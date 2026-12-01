@@ -99,7 +99,7 @@ restore → build → 測試 → 把 API 跑起來做 smoke test → build 兩�
 Azure 照用量收費。先設預算警示，每次練完就把 Resource Group 刪掉。
 
 1. `az login`，然後跑 `bash scripts/setup-azure-oidc.sh <owner>/azure-devops-lab`，它會印出三個 ID。
-2. 在 GitHub repo 加上 secrets：`AZURE_CLIENT_ID`、`AZURE_TENANT_ID`、`AZURE_SUBSCRIPTION_ID`。建立 `dev` 和 `prod` 兩個 Environment，`prod` 設定 Required reviewers。
+2. 在 GitHub repo 加上 secrets：`AZURE_CLIENT_ID`、`AZURE_TENANT_ID`、`AZURE_SUBSCRIPTION_ID`。建立 `dev` 和 `prod` 兩個 Environment，`prod` 設定 Required reviewers。最後把 repo variable `AZURE_DEPLOY_ENABLED` 設成 `true`。在這之前 CD 會自己跳過，不會因為還沒接 Azure 就每次合併都失敗。
 3. 推上 `main`。第一次 CI 跑完後，把 GHCR 上的兩個 package（`incident-api`、`incident-notifier`）設成 public，Container Apps 才拉得到。
 4. 手動跑 CD workflow，或等下一次 push。
 5. 清掉：`az group delete -n rg-incident-dev --yes`（還有 `rg-incident-prod`）。
@@ -115,7 +115,7 @@ Azure 照用量收費。先設預算警示，每次練完就把 Resource Group �
 | Dockerfile 用的 publish 產出、版本號和 `/health` 開關 | 本機確認過 |
 | Bicep（`lint`、`build`、兩個參數檔） | 編譯通過，沒有警告 |
 | Workflows | `actionlint` 通過 |
-| Docker image build、非 root 檢查 | 在 CI 上跑；本機還沒跑過（這台沒有 Docker） |
+| Docker image build、非 root 檢查、推到 GHCR | GitHub Actions 上通過（container 用 UID 1654 執行、`/health` 正常、版本號 = commit SHA） |
 | 部署到 Azure、OIDC、prod 人工同意、退版時間、APIM key 和限流、Event Hub 事件流、告警 | 已寫好，**還沒在 Azure 上實際跑過** |
 
 ## 已知限制
