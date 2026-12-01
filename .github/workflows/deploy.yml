@@ -1,0 +1,113 @@
+name: Deploy (reusable)
+
+# 被 cd.yml 呼叫：部署一個環境（dev 或 prod），部署完跑 smoke test，失敗就讓 workflow 失敗。
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      image_tag:
+        description: "要部署的 image tag（commit SHA）"
+        type: string
+        required: true
+      force_health_fail:
+        description: "退版練習：故意讓 /health 失敗"
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write   # OIDC：跟 GitHub 要一張短期 token 去換 Azure 的登入
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    # prod 的 Environment 在 GitHub 設定「Required reviewers」，跑到這裡會停下來等人按同意
+    environment: ${{ inputs.environment }}
+    env:
+      RG: rg-incident-${{ inputs.environment }}
+      LOCATION: ${{ vars.AZURE_LOCATION || 'eastasia' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.image_tag }}
+
+      - name: Image names
+        id: img
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "api=ghcr.io/$owner/incident-api:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+          echo "notifier=ghcr.io/$owner/incident-notifier:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+
+      # 只有 client ID / tenant ID / subscription ID，沒有任何密碼
+      - name: Azure login (OIDC)
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Resource group
+        run: az group create -n "$RG" -l "$LOCATION" --tags project=azure-devops-lab -o none
+
+      - name: What-if (preview changes)
+        run: |
+          az deployment group what-if -g "$RG" \
+            -f infra/main.bicep -p infra/main.${{ inputs.environment }}.bicepparam \
+            -p apiImage=${{ steps.img.outputs.api }} notifierImage=${{ steps.img.outputs.notifier }} \
+               appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }} \
+            --result-format ResourceIdOnly | tee whatif.txt
+          { echo '### What-if (${{ inputs.environment }})'; echo '```'; cat whatif.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Deploy Bicep
+        id: deploy
+        run: |
+          az deployment group create -g "$RG" -n "cd-${{ github.run_id }}" \
+            -f infra/main.bicep -p infra/main.${{ inputs.environment }}.bicepparam \
+            -p apiImage=${{ steps.img.outputs.api }} notifierImage=${{ steps.img.outputs.notifier }} \
+               appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }} \
+            --query properties.outputs -o json > outputs.json
+          echo "api_url=$(jq -r .apiUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
+          echo "notifier_url=$(jq -r .notifierUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
+          echo "apim_url=$(jq -r .apimGatewayUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for /health and check version
+        env:
+          API: ${{ steps.deploy.outputs.api_url }}
+        run: |
+          # dev 會縮到 0，第一次請求要等容器開起來
+          for i in $(seq 1 30); do
+            if curl -sf "$API/health" > /dev/null; then break; fi
+            echo "waiting for $API/health ($i)"; sleep 10
+          done
+          curl -sf "$API/health" || { echo "::error::/health failed after deploy"; exit 1; }
+          running=$(curl -s "$API/" | jq -r .version)
+          echo "running version: $running"
+          [ "$running" = "${{ inputs.image_tag }}" ] || { echo "::error::expected ${{ inputs.image_tag }}, got $running"; exit 1; }
+
+      - name: Smoke test
+        run: bash scripts/smoke-test.sh "${{ steps.deploy.outputs.api_url }}"
+
+      - name: Check Notifier received the events
+        env:
+          NOTIFIER: ${{ steps.deploy.outputs.notifier_url }}
+        run: |
+          for i in $(seq 1 12); do
+            n=$(curl -s "$NOTIFIER/notifications" | jq 'length')
+            if [ "${n:-0}" -gt 0 ]; then echo "Notifier has $n notification(s)"; curl -s "$NOTIFIER/notifications" | jq '.[0:3]'; exit 0; fi
+            sleep 10
+          done
+          # 第一次部署時權限（RBAC）可能還在生效中，先只警告
+          echo "::warning::Notifier has no notifications yet"
+
+      - name: Summary
+        run: |
+          {
+            echo "### Deployed ${{ inputs.environment }}"
+            echo "- version: \`${{ inputs.image_tag }}\`"
+            echo "- API: ${{ steps.deploy.outputs.api_url }}"
+            echo "- Notifier: ${{ steps.deploy.outputs.notifier_url }}"
+            echo "- APIM: ${{ steps.deploy.outputs.apim_url }}"
+          } >> "$GITHUB_STEP_SUMMARY"

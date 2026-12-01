@@ -1,0 +1,53 @@
+name: CD
+
+# main 的 CI 成功（image 已推到 GHCR）→ 自動部署 dev → 等人工同意 → 部署 prod
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "要部署的 commit SHA（空白 = 目前這個 commit）"
+        required: false
+      force_health_fail:
+        description: "退版練習：部署一個 /health 會失敗的版本（只部署 dev）"
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: cd
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    outputs:
+      tag: ${{ steps.t.outputs.tag }}
+    steps:
+      - id: t
+        run: echo "tag=${{ inputs.image_tag || github.event.workflow_run.head_sha || github.sha }}" >> "$GITHUB_OUTPUT"
+
+  dev:
+    needs: resolve
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: dev
+      image_tag: ${{ needs.resolve.outputs.tag }}
+      force_health_fail: ${{ inputs.force_health_fail || false }}
+    secrets: inherit
+
+  prod:
+    needs: [resolve, dev]
+    if: ${{ !inputs.force_health_fail }}
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: prod
+      image_tag: ${{ needs.resolve.outputs.tag }}
+    secrets: inherit

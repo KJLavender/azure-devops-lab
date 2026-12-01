@@ -1,0 +1,11 @@
+// 找最近一筆 POST /incidents，把同一個 OperationId 底下的請求、相依呼叫（Event Hub）、
+// 和 Notifier 端的處理串成一條時間軸。
+let op = toscalar(
+    AppRequests
+    | where Name has "POST" and Url has "/incidents"
+    | top 1 by TimeGenerated desc
+    | project OperationId);
+union AppRequests, AppDependencies, AppTraces
+| where OperationId == op
+| project TimeGenerated, AppRoleName, ItemType = Type, Name, Target, DurationMs, Success, Message
+| order by TimeGenerated asc

@@ -1,0 +1,6 @@
+<Project>
+  <!-- 所有專案共用的設定 -->
+  <PropertyGroup>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>

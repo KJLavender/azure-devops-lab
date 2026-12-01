@@ -1,0 +1,25 @@
+# .NET
+bin/
+obj/
+TestResults/
+*.user
+.vs/
+
+# Bicep / deploy outputs
+infra/*.json
+outputs.json
+whatif.txt
+
+# 規劃文件只留在本機
+PLAN.md
+PLANS.md
+plan.md
+*-plan.md
+*_plan.md
+plans/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

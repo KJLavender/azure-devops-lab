@@ -1,0 +1,126 @@
+# azure-devops-lab
+
+[English](README.md) | **繁體中文**
+
+一個練習用的小專案：用 .NET 寫一個「設備異常回報」服務，把從寫程式到上 Azure 的整條路都走一遍，包括測試、容器 image、GitHub Actions 的 CI/CD、用程式碼建基礎設施（Bicep）、API Gateway（APIM）、用 Event Hub 傳事件、監控。
+
+服務本身故意做得很小，重點是它外面那一整套交付流程。
+
+## 這個服務在做什麼
+
+- 透過 API 回報一筆異常（Incident），一開始是 `Open`。
+- 指派給某人處理（`Assigned`），處理完填結果結案（`Resolved`）。
+- 順序是固定的：`Open → Assigned → Resolved`。想從 `Open` 直接跳到 `Resolved`，會回 HTTP 409 擋下來。
+- 每次狀態改變，都會發一筆事件到 Azure Event Hub（Azure 代管的訊息佇列）。另一個服務 Notifier 讀到事件就寫一筆通知紀錄。兩個服務從不直接呼叫對方。
+
+```
+Client → APIM → Incident API（Container Apps）→ Event Hub → Notifier（Container Apps）
+                        │                                       │
+                        └──────→ Application Insights / Log Analytics ←┘
+```
+
+- **APIM**（API Management）：擋在 API 前面的閘道，檢查 subscription key、限制每個用戶多久能打幾次。
+- **Container Apps**：Azure 幫我們跑 container，不用自己管機器或 Kubernetes。
+- **Managed Identity**：每個服務在 Azure 上有自己的身分，所以任何地方都不用存密碼或連線字串。
+
+## 程式架構
+
+程式照 DDD 的方式分層，商業規則不認識資料庫，也不認識 HTTP。
+
+```
+src/
+  Incidents.Domain/          Incident 實體和狀態規則，不依賴任何外部套件
+  Incidents.Application/     使用案例：回報、指派、結案
+  Incidents.Infrastructure/  儲存（目前用記憶體）和發 Event Hub 事件
+  Incidents.Contracts/       兩個服務共用的事件格式
+  Incidents.Api/             HTTP 端點、/health、OpenAPI 文件
+  Incidents.Notifier/        讀 Event Hub、記錄通知
+tests/                       Domain、API、Notifier 的 xUnit 測試
+infra/                       所有 Azure 資源的 Bicep，以及 KQL 查詢
+.github/workflows/           ci.yml、cd.yml、deploy.yml
+scripts/                     smoke test、退版、APIM 檢查、OIDC 設定
+```
+
+要把記憶體儲存換成真的資料庫，只要在 `Infrastructure` 多寫一個類別，Domain 和 Application 都不用動。
+
+## 在本機跑
+
+需要 .NET 10 SDK。
+
+```bash
+dotnet test                                   # 28 個測試
+dotnet run --project src/Incidents.Api --urls http://localhost:5080
+bash scripts/smoke-test.sh http://localhost:5080
+```
+
+沒有設定 Event Hub 的時候，API 只會把事件寫進 log。smoke test 跑起來長這樣：
+
+```
+  ok   GET /health → HTTP 200
+  ok   POST /incidents → HTTP 201
+  ok   Open → Resolved（應該被擋） → HTTP 409
+  ok   Open → Assigned → HTTP 200
+  ok   Assigned → Resolved → HTTP 200
+All good.
+```
+
+## API
+
+| 方法 | 路徑 | 說明 |
+|---|---|---|
+| POST | `/incidents` | `{"title": "...", "description": "..."}` → 201 |
+| GET | `/incidents`、`/incidents/{id}` | |
+| POST | `/incidents/{id}/assign` | `{"assignee": "..."}`，只有 `Open` 可以，不然回 409 |
+| POST | `/incidents/{id}/resolve` | `{"resolution": "..."}`，只有 `Assigned` 可以，不然回 409 |
+| GET | `/health` | 正常回 200，不正常回 503 |
+| GET | `/` | 服務名稱和目前跑的版本（commit SHA） |
+| GET | `/openapi/v1.json` | 給 APIM 匯入 API 用 |
+
+錯誤：輸入不對或 JSON 壞掉 → 400，找不到 → 404，狀態順序不對 → 409。
+
+## 自動化流程
+
+**CI**（`ci.yml`），每個 PR 和 `main` 都會跑：
+restore → build → 測試 → 把 API 跑起來做 smoke test → build 兩個 image → 檢查 container 不是用 root 跑、`/health` 有回應。如果是 `main`，再把 image 推到 GitHub Container Registry（GHCR），tag 用 commit SHA。
+
+**CD**（`cd.yml` + `deploy.yml`），`main` 的 CI 通過後：
+用 OIDC 登入 Azure → `what-if`（先列出會改什麼）→ 部署 Bicep → 等 `/health` 正常 → 確認跑的是新版本 → smoke test → 確認 Notifier 有收到事件。`dev` 自動部署，`prod` 要有人在 GitHub Environments 按同意才會部署。
+
+**OIDC** 的意思是：GitHub 每次給 workflow 一張短期 token，Azure 只信任這個 repo 發出的 token。repo 裡只存三個 ID、沒有密碼，所以沒有東西要定期換，也沒有東西會外洩。
+
+**退版**有兩種做法：
+1. `scripts/rollback-revision.sh dev`：把流量切回 Container Apps 的上一個 revision（版本），不用重新 build。
+2. `git revert` 有問題的 commit，讓 CD 重新部署。
+
+練習的時候，手動跑 CD 並勾選 `force_health_fail`，會部署一個 `/health` 回 503 的版本，workflow 應該會在健康檢查那一步失敗。
+
+## 部署到 Azure
+
+Azure 照用量收費。先設預算警示，每次練完就把 Resource Group 刪掉。
+
+1. `az login`，然後跑 `bash scripts/setup-azure-oidc.sh <owner>/azure-devops-lab`，它會印出三個 ID。
+2. 在 GitHub repo 加上 secrets：`AZURE_CLIENT_ID`、`AZURE_TENANT_ID`、`AZURE_SUBSCRIPTION_ID`。建立 `dev` 和 `prod` 兩個 Environment，`prod` 設定 Required reviewers。
+3. 推上 `main`。第一次 CI 跑完後，把 GHCR 上的兩個 package（`incident-api`、`incident-notifier`）設成 public，Container Apps 才拉得到。
+4. 手動跑 CD workflow，或等下一次 push。
+5. 清掉：`az group delete -n rg-incident-dev --yes`（還有 `rg-incident-prod`）。
+
+可選：設定 repo variable `AZURE_LOCATION`（預設 `eastasia`）。在 `infra/main.*.bicepparam` 的 `alertEmail` 填信箱，就會建立「5 分鐘內失敗請求太多就寄信」的告警。
+
+## 目前進度
+
+| 項目 | 狀態 |
+|---|---|
+| Domain 規則、API、Notifier、錯誤處理 | 完成，28 個測試涵蓋 |
+| 對跑起來的 API 做 smoke test | 本機通過 |
+| Dockerfile 用的 publish 產出、版本號和 `/health` 開關 | 本機確認過 |
+| Bicep（`lint`、`build`、兩個參數檔） | 編譯通過，沒有警告 |
+| Workflows | `actionlint` 通過 |
+| Docker image build、非 root 檢查 | 在 CI 上跑；本機還沒跑過（這台沒有 Docker） |
+| 部署到 Azure、OIDC、prod 人工同意、退版時間、APIM key 和限流、Event Hub 事件流、告警 | 已寫好，**還沒在 Azure 上實際跑過** |
+
+## 已知限制
+
+- 資料存在記憶體，重開就沒了，而且只能跑一個 API 副本。
+- 事件是存檔之後才發。如果那一刻 Event Hub 掛了，資料有存到但事件會掉。常見解法是加一張 outbox 表，這裡還沒做。
+- Notifier 開對外連線只是為了展示 `/notifications`。
+- APIM 的 `rate-limit` policy 和各 tier 支援的功能會變動，要用之前先看 Azure 官方文件。

@@ -1,0 +1,109 @@
+using Incidents.Domain;
+
+namespace Incidents.Domain.Tests;
+
+public class IncidentTests
+{
+    private static readonly DateTimeOffset T0 = new(2026, 12, 1, 9, 0, 0, TimeSpan.Zero);
+
+    private static Incident NewIncident() => Incident.Report("機台 A3 溫度過高", "超過 90 度", T0);
+
+    [Fact]
+    public void Report_starts_as_Open_and_raises_created_event()
+    {
+        var incident = NewIncident();
+
+        Assert.Equal(IncidentStatus.Open, incident.Status);
+        var e = Assert.Single(incident.PendingEvents);
+        Assert.Null(e.From);
+        Assert.Equal(IncidentStatus.Open, e.To);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData(null)]
+    public void Report_rejects_empty_title(string? title)
+    {
+        Assert.Throws<DomainException>(() => Incident.Report(title!, "", T0));
+    }
+
+    [Fact]
+    public void Open_can_be_assigned()
+    {
+        var incident = NewIncident();
+
+        incident.Assign("Alice", T0.AddMinutes(5));
+
+        Assert.Equal(IncidentStatus.Assigned, incident.Status);
+        Assert.Equal("Alice", incident.AssignedTo);
+        Assert.Equal(T0.AddMinutes(5), incident.UpdatedAt);
+    }
+
+    [Fact]
+    public void Assigned_can_be_resolved()
+    {
+        var incident = NewIncident();
+        incident.Assign("Alice", T0);
+
+        incident.Resolve("更換風扇", T0.AddHours(1));
+
+        Assert.Equal(IncidentStatus.Resolved, incident.Status);
+        Assert.Equal("更換風扇", incident.Resolution);
+    }
+
+    [Fact]
+    public void Open_cannot_jump_straight_to_Resolved()
+    {
+        var incident = NewIncident();
+
+        var ex = Assert.Throws<InvalidStatusTransitionException>(() => incident.Resolve("直接結案", T0));
+
+        Assert.Equal(IncidentStatus.Open, ex.From);
+        Assert.Equal(IncidentStatus.Resolved, ex.To);
+        Assert.Equal(IncidentStatus.Open, incident.Status); // 狀態沒有被改掉
+    }
+
+    [Fact]
+    public void Resolved_cannot_be_assigned_again()
+    {
+        var incident = NewIncident();
+        incident.Assign("Alice", T0);
+        incident.Resolve("ok", T0);
+
+        Assert.Throws<InvalidStatusTransitionException>(() => incident.Assign("Amy", T0));
+    }
+
+    [Fact]
+    public void Assigned_cannot_be_assigned_again()
+    {
+        var incident = NewIncident();
+        incident.Assign("Alice", T0);
+
+        Assert.Throws<InvalidStatusTransitionException>(() => incident.Assign("Amy", T0));
+    }
+
+    [Fact]
+    public void Each_status_change_raises_one_event_in_order()
+    {
+        var incident = NewIncident();
+        incident.Assign("Alice", T0);
+        incident.Resolve("ok", T0);
+
+        Assert.Collection(incident.PendingEvents,
+            e => Assert.Equal((null, IncidentStatus.Open), (e.From, e.To)),
+            e => Assert.Equal((IncidentStatus.Open, IncidentStatus.Assigned), (e.From, e.To)),
+            e => Assert.Equal((IncidentStatus.Assigned, IncidentStatus.Resolved), (e.From, e.To)));
+    }
+
+    [Fact]
+    public void Failed_transition_does_not_raise_event()
+    {
+        var incident = NewIncident();
+        incident.ClearPendingEvents();
+
+        Assert.Throws<InvalidStatusTransitionException>(() => incident.Resolve("x", T0));
+
+        Assert.Empty(incident.PendingEvents);
+    }
+}

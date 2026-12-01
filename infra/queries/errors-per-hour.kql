@@ -1,0 +1,9 @@
+// 每小時的失敗請求數（在 Log Analytics workspace 執行）
+AppRequests
+| where TimeGenerated > ago(24h)
+| summarize
+    total = count(),
+    failed = countif(Success == false)
+    by bin(TimeGenerated, 1h), AppRoleName
+| extend failureRate = round(100.0 * failed / total, 1)
+| order by TimeGenerated desc
