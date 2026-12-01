@@ -50,7 +50,9 @@ jobs:
           path: TestResults
 
   image:
-    name: Image (${{ matrix.name }})
+    # 不在 name 裡放 matrix 變數：GitHub 會自動顯示成 Image (api)、Image (notifier)，
+    # job 被跳過時也不會出現 ${{ }} 原文
+    name: Image
     needs: test
     runs-on: ubuntu-latest
     permissions:
@@ -58,17 +60,20 @@ jobs:
       packages: write
     strategy:
       matrix:
-        include:
-          - name: incident-api
-            dockerfile: src/Incidents.Api/Dockerfile
-          - name: incident-notifier
-            dockerfile: src/Incidents.Notifier/Dockerfile
+        service: [api, notifier]
     steps:
       - uses: actions/checkout@v7
 
-      - name: Image name (GHCR needs lowercase)
+      - name: Image name and Dockerfile
         id: img
-        run: echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${{ matrix.name }}" >> "$GITHUB_OUTPUT"
+        run: |
+          case "${{ matrix.service }}" in
+            api) project=Incidents.Api ;;
+            notifier) project=Incidents.Notifier ;;
+          esac
+          # GHCR 的名稱要小寫
+          echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/incident-${{ matrix.service }}" >> "$GITHUB_OUTPUT"
+          echo "dockerfile=src/$project/Dockerfile" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v4
 
@@ -76,12 +81,12 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ${{ matrix.dockerfile }}
+          file: ${{ steps.img.outputs.dockerfile }}
           load: true
           tags: ${{ steps.img.outputs.name }}:${{ github.sha }}
           build-args: APP_VERSION=${{ github.sha }}
-          cache-from: type=gha,scope=${{ matrix.name }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
       - name: Check container runs as non-root and /health works
         run: |
@@ -109,10 +114,10 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: ${{ matrix.dockerfile }}
+          file: ${{ steps.img.outputs.dockerfile }}
           push: true
           tags: |
             ${{ steps.img.outputs.name }}:${{ github.sha }}
             ${{ steps.img.outputs.name }}:latest
           build-args: APP_VERSION=${{ github.sha }}
-          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-from: type=gha,scope=${{ matrix.service }}
