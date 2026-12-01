@@ -99,7 +99,7 @@ To practice, run CD manually with `force_health_fail = true`. That deploys a ver
 Azure charges by usage. Set a budget alert first, and delete the resource groups when you finish each session.
 
 1. `az login`, then `bash scripts/setup-azure-oidc.sh <owner>/azure-devops-lab`. It prints three IDs.
-2. In the GitHub repo, add secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`. Create Environments `dev` and `prod`, and add required reviewers to `prod`.
+2. In the GitHub repo, add secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`. Create Environments `dev` and `prod`, and add required reviewers to `prod`. Then set the repo variable `AZURE_DEPLOY_ENABLED` to `true`. Until then, CD skips itself, so merges don't fail just because Azure isn't connected yet.
 3. Push to `main`. After the first CI run, set both GHCR packages (`incident-api`, `incident-notifier`) to public so Container Apps can pull them.
 4. Run the CD workflow, or wait for the next push.
 5. Clean up: `az group delete -n rg-incident-dev --yes` (and `rg-incident-prod`).
@@ -115,7 +115,7 @@ Optional: set the repo variable `AZURE_LOCATION` (default `eastasia`). Put an em
 | Publish output that the Dockerfile uses; version and `/health` switch | Checked locally |
 | Bicep (`lint`, `build`, both param files) | Compiles with no warnings |
 | Workflows | Pass `actionlint` |
-| Docker image build, non-root check | Runs in CI. Not run locally yet (no Docker on this machine) |
+| Docker image build, non-root check, push to GHCR | Passed in GitHub Actions (container runs as UID 1654, `/health` OK, version = commit SHA) |
 | Deploy to Azure, OIDC, prod approval, rollback timing, APIM key and rate limit, Event Hub flow, alert | Written, **not yet run on Azure** |
 
 ## Known limits

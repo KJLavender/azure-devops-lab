@@ -27,7 +27,11 @@ concurrency:
 jobs:
   resolve:
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    # 還沒接上 Azure 之前不部署：repo variable AZURE_DEPLOY_ENABLED 設成 true 才會跑
+    if: >-
+      vars.AZURE_DEPLOY_ENABLED == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'))
     outputs:
       tag: ${{ steps.t.outputs.tag }}
     steps:
