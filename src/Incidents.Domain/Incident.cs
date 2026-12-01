@@ -57,7 +57,7 @@ public sealed class Incident
     {
         if (string.IsNullOrWhiteSpace(resolution))
             throw new DomainException("結案要寫處理結果。");
-        if (Status != IncidentStatus.Assigned)
+        if (Status == IncidentStatus.Resolved)
             throw new InvalidStatusTransitionException(Status, IncidentStatus.Resolved);
 
         Resolution = resolution.Trim();
