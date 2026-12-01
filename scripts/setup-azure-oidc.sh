@@ -3,18 +3,28 @@
 # 用法：scripts/setup-azure-oidc.sh <github-owner>/<repo>
 # 需要：已經 az login，而且你對這個 subscription 有 Owner 權限。
 set -euo pipefail
+# Windows 的 Git Bash 會把 /subscriptions/... 當成檔案路徑改寫，關掉這個行為
+export MSYS_NO_PATHCONV=1
 
 REPO="${1:?usage: setup-azure-oidc.sh <owner>/<repo>}"
 NAME="github-azure-devops-lab"
-SUB_ID=$(az account show --query id -o tsv)
-TENANT_ID=$(az account show --query tenantId -o tsv)
+SUB_ID=$(az account show --query id -o tsv | tr -d '\r')
+TENANT_ID=$(az account show --query tenantId -o tsv | tr -d '\r')
 
-echo "Creating app registration $NAME ..."
-APP_ID=$(az ad app create --display-name "$NAME" --query appId -o tsv)
+# 可以重跑：已經有同名的 App 就沿用，不再新建
+APP_ID=$(az ad app list --display-name "$NAME" --query "[0].appId" -o tsv | tr -d '\r')
+if [[ -z "$APP_ID" ]]; then
+  echo "Creating app registration $NAME ..."
+  APP_ID=$(az ad app create --display-name "$NAME" --query appId -o tsv | tr -d '\r')
+else
+  echo "Reusing app registration $NAME ($APP_ID)"
+fi
 az ad sp create --id "$APP_ID" -o none 2>/dev/null || true
 
 # 只信任這個 repo 的 dev / prod 兩個 GitHub Environment 發出的 token
+EXISTING=$(az ad app federated-credential list --id "$APP_ID" --query "[].name" -o tsv | tr -d '\r')
 for ENV in dev prod; do
+  grep -qx "github-$ENV" <<<"$EXISTING" && continue
   az ad app federated-credential create --id "$APP_ID" --parameters "{
     \"name\": \"github-$ENV\",
     \"issuer\": \"https://token.actions.githubusercontent.com\",
