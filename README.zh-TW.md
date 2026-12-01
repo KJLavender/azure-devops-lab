@@ -115,6 +115,7 @@ Azure 照用量收費。先設預算警示，每次練完就把 Resource Group �
 | Dockerfile 用的 publish 產出、版本號和 `/health` 開關 | 本機確認過 |
 | Bicep（`lint`、`build`、兩個參數檔） | 編譯通過，沒有警告 |
 | Workflows | `actionlint` 通過 |
+| CI 抓得到有問題的 PR | PR #2 實測：拿掉狀態規則後 3 個測試失敗、CI 亮紅燈。但目前還擋不住合併，因為 private repo 的分支保護要 GitHub Pro |
 | Docker image build、非 root 檢查、推到 GHCR | GitHub Actions 上通過（container 用 UID 1654 執行、`/health` 正常、版本號 = commit SHA） |
 | 部署到 Azure、OIDC、prod 人工同意、退版時間、APIM key 和限流、Event Hub 事件流、告警 | 已寫好，**還沒在 Azure 上實際跑過** |
 

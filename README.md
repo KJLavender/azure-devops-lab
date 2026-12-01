@@ -115,6 +115,7 @@ Optional: set the repo variable `AZURE_LOCATION` (default `eastasia`). Put an em
 | Publish output that the Dockerfile uses; version and `/health` switch | Checked locally |
 | Bicep (`lint`, `build`, both param files) | Compiles with no warnings |
 | Workflows | Pass `actionlint` |
+| CI catches a bad PR | Tried in PR #2: removing the status rule made 3 tests fail and CI went red. Merging is not blocked yet, because branch protection on a private repo needs GitHub Pro |
 | Docker image build, non-root check, push to GHCR | Passed in GitHub Actions (container runs as UID 1654, `/health` OK, version = commit SHA) |
 | Deploy to Azure, OIDC, prod approval, rollback timing, APIM key and rate limit, Event Hub flow, alert | Written, **not yet run on Azure** |
 
