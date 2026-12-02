@@ -33,6 +33,12 @@ param alertFailedRequestThreshold int = 5
 @description('退版練習用：true 會讓 /health 故意失敗')
 param forceHealthFail bool = false
 
+@description('免費試用用：共用一個現有的 Container Apps 環境（填它的 resource ID）；空白就自己建')
+param existingContainerAppsEnvironmentId string = ''
+
+@description('共用環境所在的區域，例如 eastasia')
+param existingContainerAppsEnvironmentLocation string = ''
+
 var suffix = take(uniqueString(resourceGroup().id), 6)
 var namePrefix = 'incident-${environmentName}'
 var tags = {
@@ -79,6 +85,8 @@ module apps 'modules/containerapps.bicep' = {
     eventHubName: messaging.outputs.eventHubName
     checkpointStorageAccountName: messaging.outputs.storageAccountName
     checkpointContainerName: messaging.outputs.checkpointContainerName
+    existingEnvironmentId: existingContainerAppsEnvironmentId
+    existingEnvironmentLocation: existingContainerAppsEnvironmentLocation
   }
 }
 

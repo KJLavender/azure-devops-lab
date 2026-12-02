@@ -15,6 +15,12 @@ param eventHubName string
 param checkpointStorageAccountName string
 param checkpointContainerName string
 
+@description('不是空的就不建新的 Container Apps 環境，改用這個現有的（免費試用整個訂用帳戶只能有 1 個環境）')
+param existingEnvironmentId string = ''
+
+@description('用現有環境時，app 要跟環境放同一個區域，例如 eastasia')
+param existingEnvironmentLocation string = ''
+
 // 內建角色的 ID（Azure 全域固定）
 var roleEventHubsDataSender = '2b629674-e913-4c01-ae53-ef4638d8f975'
 var roleEventHubsDataReceiver = 'a638d3c7-ab3a-418d-83e6-5f17a39d4fde'
@@ -40,7 +46,10 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
   name: checkpointStorageAccountName
 }
 
-resource env 'Microsoft.App/managedEnvironments@2024-03-01' = {
+var useExistingEnvironment = !empty(existingEnvironmentId)
+var appLocation = useExistingEnvironment ? existingEnvironmentLocation : location
+
+resource env 'Microsoft.App/managedEnvironments@2024-03-01' = if (!useExistingEnvironment) {
   name: '${namePrefix}-env'
   location: location
   tags: tags
@@ -54,6 +63,8 @@ resource env 'Microsoft.App/managedEnvironments@2024-03-01' = {
     }
   }
 }
+
+var environmentId = useExistingEnvironment ? existingEnvironmentId : env.id
 
 var healthProbes = [
   {
@@ -72,11 +83,11 @@ var healthProbes = [
 
 resource api 'Microsoft.App/containerApps@2024-03-01' = {
   name: '${namePrefix}-api'
-  location: location
+  location: appLocation
   tags: tags
   identity: { type: 'SystemAssigned' }
   properties: {
-    managedEnvironmentId: env.id
+    managedEnvironmentId: environmentId
     configuration: {
       // Multiple：舊版本（revision）會保留，退版時可以直接把流量切回去
       activeRevisionsMode: 'Multiple'
@@ -126,11 +137,11 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
 
 resource notifier 'Microsoft.App/containerApps@2024-03-01' = {
   name: '${namePrefix}-notifier'
-  location: location
+  location: appLocation
   tags: tags
   identity: { type: 'SystemAssigned' }
   properties: {
-    managedEnvironmentId: env.id
+    managedEnvironmentId: environmentId
     configuration: {
       activeRevisionsMode: 'Single'
       // 只為了展示 /notifications 才開對外；API 和 Notifier 之間沒有直接呼叫

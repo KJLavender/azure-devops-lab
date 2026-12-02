@@ -104,7 +104,7 @@ Azure 照用量收費。先設預算警示，每次練完就把 Resource Group �
 4. 手動跑 CD workflow，或等下一次 push。
 5. 清掉：`az group delete -n rg-incident-dev --yes`（還有 `rg-incident-prod`）。
 
-區域：dev 用 `AZURE_LOCATION`（預設 `eastasia`），prod 用 `AZURE_LOCATION_PROD`（預設 `southeastasia`）。故意分開，是因為免費試用的訂用帳戶每個區域只能有 1 個 Container Apps 環境。可選：在 `infra/main.*.bicepparam` 的 `alertEmail` 填信箱，就會建立「5 分鐘內失敗請求太多就寄信」的告警。
+區域：dev 用 `AZURE_LOCATION`（預設 `eastasia`），prod 用 `AZURE_LOCATION_PROD`（預設 `southeastasia`）。免費試用的訂用帳戶整個只能有 1 個 Container Apps 環境。repo variable `SHARE_CONTAINERAPPS_ENV=true` 時，prod 的兩個服務會跑在 dev 的環境裡；Event Hub、Storage、監控、APIM、身分這些仍然各自分開。這樣 prod 的容器 console log 會進到 dev 的 Log Analytics，但追蹤資料還是進 prod 的 Application Insights。一般付費的訂用帳戶不要設這個變數，每個環境就會各自建立。可選：在 `infra/main.*.bicepparam` 的 `alertEmail` 填信箱，就會建立「5 分鐘內失敗請求太多就寄信」的告警。
 
 ## 目前進度
 
