@@ -92,15 +92,19 @@ jobs:
         env:
           API: ${{ steps.deploy.outputs.api_url }}
         run: |
-          # dev 會縮到 0，第一次請求要等容器開起來
+          # 部署完成後，Container Apps 要等新 revision 準備好才把流量切過去，
+          # 中間一小段時間打到的還是舊版。dev 縮到 0 時，第一次請求也要等容器開起來。
+          # 所以這裡等到「健康 + 版本號是這次的 commit」才算過，最多約 5 分鐘。
+          expected="${{ inputs.image_tag }}"
           for i in $(seq 1 30); do
-            if curl -sf "$API/health" > /dev/null; then break; fi
-            echo "waiting for $API/health ($i)"; sleep 10
+            running=$(curl -sf "$API/" | jq -r .version 2>/dev/null || true)
+            if [ "$running" = "$expected" ] && curl -sf "$API/health" > /dev/null; then
+              echo "running version: $running (after $i check(s))"; exit 0
+            fi
+            echo "waiting: running=${running:-none}, expected=$expected ($i)"; sleep 10
           done
-          curl -sf "$API/health" || { echo "::error::/health failed after deploy"; exit 1; }
-          running=$(curl -s "$API/" | jq -r .version)
-          echo "running version: $running"
-          [ "$running" = "${{ inputs.image_tag }}" ] || { echo "::error::expected ${{ inputs.image_tag }}, got $running"; exit 1; }
+          echo "::error::after ~5 minutes the API still serves ${running:-nothing}, expected $expected (or /health failed)"
+          exit 1
 
       - name: Smoke test
         run: bash scripts/smoke-test.sh "${{ steps.deploy.outputs.api_url }}"
