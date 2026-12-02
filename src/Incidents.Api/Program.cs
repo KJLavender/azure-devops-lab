@@ -10,7 +10,8 @@ AppContext.SetSwitch("Azure.Experimental.EnableActivitySource", true);
 var builder = WebApplication.CreateBuilder(args);
 
 builder.Services.AddIncidentServices(builder.Configuration);
-builder.Services.AddOpenApi();
+// 產生 OpenAPI 3.0：.NET 10 預設是 3.1，但 APIM 匯入時看不懂 3.1 的寫法（例如 type: ["null","string"]）
+builder.Services.AddOpenApi(o => o.OpenApiVersion = Microsoft.OpenApi.OpenApiSpecVersion.OpenApi3_0);
 builder.Services.AddProblemDetails();
 builder.Services.AddExceptionHandler<DomainExceptionHandler>();
 builder.Services.AddHealthChecks()
