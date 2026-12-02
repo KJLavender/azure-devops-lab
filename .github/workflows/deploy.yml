@@ -69,21 +69,24 @@ jobs:
           az deployment group what-if -g "$RG" \
             -f infra/main.bicep -p infra/main.${{ inputs.environment }}.bicepparam \
             -p apiImage=${{ steps.img.outputs.api }} notifierImage=${{ steps.img.outputs.notifier }} \
-               appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }}                ${{ steps.sharedenv.outputs.params }} \
+               appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }} \
+               ${{ steps.sharedenv.outputs.params }} \
             --result-format ResourceIdOnly | tee whatif.txt
           { echo '### What-if (${{ inputs.environment }})'; echo '```'; cat whatif.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Deploy Bicep
+      # 第一段：先部署服務，APIM 先不動（deployApim=false）。
+      # APIM 會從 API 抓 OpenAPI 文件，要等新版本真的上線、驗證過再部署它，不然會抓到舊版。
+      - name: Deploy Bicep (apps)
         id: deploy
         run: |
-          az deployment group create -g "$RG" -n "cd-${{ github.run_id }}" \
+          az deployment group create -g "$RG" -n "cd-${{ github.run_id }}-apps" \
             -f infra/main.bicep -p infra/main.${{ inputs.environment }}.bicepparam \
             -p apiImage=${{ steps.img.outputs.api }} notifierImage=${{ steps.img.outputs.notifier }} \
-               appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }}                ${{ steps.sharedenv.outputs.params }} \
+               appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }} \
+               ${{ steps.sharedenv.outputs.params }} deployApim=false \
             --query properties.outputs -o json > outputs.json
           echo "api_url=$(jq -r .apiUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
           echo "notifier_url=$(jq -r .notifierUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
-          echo "apim_url=$(jq -r .apimGatewayUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
 
       - name: Wait for /health and check version
         env:
@@ -114,6 +117,19 @@ jobs:
           # 第一次部署時權限（RBAC）可能還在生效中，先只警告
           echo "::warning::Notifier has no notifications yet"
 
+      # 第二段：服務驗證過了，再照參數檔原本的設定完整部署一次（prod 會建立或更新 APIM）。
+      # 服務的設定沒變，所以不會多出新的 revision。
+      - name: Deploy Bicep (API gateway)
+        id: gateway
+        run: |
+          az deployment group create -g "$RG" -n "cd-${{ github.run_id }}" \
+            -f infra/main.bicep -p infra/main.${{ inputs.environment }}.bicepparam \
+            -p apiImage=${{ steps.img.outputs.api }} notifierImage=${{ steps.img.outputs.notifier }} \
+               appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }} \
+               ${{ steps.sharedenv.outputs.params }} \
+            --query properties.outputs -o json > outputs.json
+          echo "apim_url=$(jq -r .apimGatewayUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
+
       - name: Summary
         run: |
           {
@@ -121,5 +137,5 @@ jobs:
             echo "- version: \`${{ inputs.image_tag }}\`"
             echo "- API: ${{ steps.deploy.outputs.api_url }}"
             echo "- Notifier: ${{ steps.deploy.outputs.notifier_url }}"
-            echo "- APIM: ${{ steps.deploy.outputs.apim_url }}"
+            echo "- APIM: ${{ steps.gateway.outputs.apim_url }}"
           } >> "$GITHUB_STEP_SUMMARY"
