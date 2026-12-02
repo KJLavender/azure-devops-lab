@@ -48,7 +48,7 @@ scripts/                     smoke test、退版、APIM 檢查、OIDC 設定
 需要 .NET 10 SDK。
 
 ```bash
-dotnet test                                   # 28 個測試
+dotnet test                                   # 29 個測試
 dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
@@ -84,7 +84,9 @@ All good.
 restore → build → 測試 → 把 API 跑起來做 smoke test → build 兩個 image → 檢查 container 不是用 root 跑、`/health` 有回應。如果是 `main`，再把 image 推到 GitHub Container Registry（GHCR），tag 用 commit SHA。
 
 **CD**（`cd.yml` + `deploy.yml`），`main` 的 CI 通過後：
-用 OIDC 登入 Azure → `what-if`（先列出會改什麼）→ 部署 Bicep → 等 `/health` 正常 → 確認跑的是新版本 → smoke test → 確認 Notifier 有收到事件。`dev` 自動部署，`prod` 要有人在 GitHub Environments 按同意才會部署。
+用 OIDC 登入 Azure → `what-if`（先列出會改什麼）→ 部署兩個服務 → 等到新 revision ready、`/health` 正常、跑的是新版本 → smoke test → 確認 Notifier 有收到事件 → 部署 APIM。`dev` 自動部署，`prod` 要有人在 GitHub Environments 按同意才會部署。
+
+APIM 故意放在最後：它會匯入 API 的 OpenAPI 文件，所以要等新版本真的在服務了才能跑。
 
 **OIDC** 的意思是：GitHub 每次給 workflow 一張短期 token，Azure 只信任這個 repo 發出的 token。repo 裡只存三個 ID、沒有密碼，所以沒有東西要定期換，也沒有東西會外洩。
 
@@ -92,7 +94,7 @@ restore → build → 測試 → 把 API 跑起來做 smoke test → build 兩�
 1. `scripts/rollback-revision.sh dev`：把流量切回 Container Apps 的上一個 revision（版本），不用重新 build。
 2. `git revert` 有問題的 commit，讓 CD 重新部署。
 
-練習的時候，手動跑 CD 並勾選 `force_health_fail`，會部署一個 `/health` 回 503 的版本，workflow 應該會在健康檢查那一步失敗。
+練習的時候，手動跑 CD 並勾選 `force_health_fail`，會部署一個 `/health` 回 503 的版本，workflow 應該會在檢查新 revision 是否 ready 那一步失敗。
 
 ## 部署到 Azure
 
@@ -110,7 +112,7 @@ Azure 照用量收費。先設預算警示，每次練完就把 Resource Group �
 
 | 項目 | 狀態 |
 |---|---|
-| Domain 規則、API、Notifier、錯誤處理 | 完成，28 個測試涵蓋 |
+| Domain 規則、API、Notifier、錯誤處理 | 完成，29 個測試涵蓋 |
 | 對跑起來的 API 做 smoke test | 本機通過 |
 | Dockerfile 用的 publish 產出、版本號和 `/health` 開關 | 本機確認過 |
 | Bicep（`lint`、`build`、兩個參數檔） | 編譯通過，沒有警告 |
@@ -118,7 +120,26 @@ Azure 照用量收費。先設預算警示，每次練完就把 Resource Group �
 | CI 抓得到有問題的 PR | PR #2 實測：拿掉狀態規則後 3 個測試失敗、CI 亮紅燈 |
 | `main` 有保護 | 一定要開 PR，而且三個檢查都通過才能合併。實測直接 push 到 `main` 會被拒絕 |
 | Docker image build、非 root 檢查、推到 GHCR | GitHub Actions 上通過（container 用 UID 1654 執行、`/health` 正常、版本號 = commit SHA） |
-| 部署到 Azure、OIDC、prod 人工同意、退版時間、APIM key 和限流、Event Hub 事件流、告警 | 已寫好，**還沒在 Azure 上實際跑過** |
+| 用 OIDC 部署到 Azure | 完成。每次合併 dev 都自動部署；prod 會停下來等人同意，同意後才部署 |
+| APIM | 不帶 key → 401；帶 key → 200；連打 15 次，大約第 9 次開始回 429（Consumption 方案的計數是大約值，中間還夾了一次 200） |
+| Event Hub 事件流 | 每次狀態改變，Notifier 都有收到 |
+| Notifier 關掉再打開 | 關機期間送出的事件，重開後都補收到了（它會從上次的 checkpoint 接著讀） |
+| 退版方法 1：切 revision | 19 秒（`scripts/rollback-revision.sh dev`） |
+| 退版方法 2：`git revert` | 從開始 revert 到 dev 跑修好的版本共 9 分 46 秒：revert PR 的 CI 約 1.5 分、等 `main` 的 CI 約 1.5 分、CD 約 6.5 分 |
+| 有問題的基礎設施設定 | 健康檢查路徑寫錯：CI 會過（測試沒涵蓋 Bicep），但 CD 停在 dev，因為新 revision 一直沒 ready。prod 沒被動到，使用者一直拿到上一個好版本 |
+| 監控 | `errors-per-hour.kql`、`trace-one-incident.kql` 都查得到資料。一條 trace 串起 API 請求 → 送進 Event Hub → Notifier 處理 → 寫 checkpoint |
+| 錯誤告警信 | 還沒設定（`alertEmail` 是空的） |
+
+## 第一次真的部署學到的事
+
+本機和 CI 全部通過，但第一次上 Azure 還是失敗了六種方式，每一個都用一個 PR 修好：
+
+1. **OIDC 身分格式**：新建的 repo 送出的是 `repo:<owner>@<id>/<repo>@<id>:environment:<env>`，不是舊的 `repo:<owner>/<repo>:...`。設定腳本現在兩種都登記。
+2. **Git Bash 改寫路徑**：在 Windows 上 `--scope /subscriptions/...` 被當成檔案路徑。設定腳本加上 `MSYS_NO_PATHCONV=1`。
+3. **免費試用的限制**：整個訂用帳戶只能有 1 個 Container Apps 環境，所以 `SHARE_CONTAINERAPPS_ENV=true` 時 prod 共用 dev 的環境。
+4. **APIM 和 OpenAPI 3.1**：.NET 10 預設產生 3.1，APIM 不接受。API 改成提供 3.0，並加了測試鎖住。
+5. **部署完成時流量還沒切過去**：剛部署完，舊 revision 還在服務，所以只檢查一次版本會失敗，APIM 也抓到舊文件。CD 改成會等，而且最後才部署 APIM。
+6. **壞掉的版本看起來很健康**：退版練習時，平台繼續用舊 revision 服務，只看網址的檢查都過了。CD 現在還要求最新的 revision 必須 ready。
 
 ## 已知限制
 
