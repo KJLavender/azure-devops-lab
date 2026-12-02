@@ -104,7 +104,7 @@ Azure charges by usage. Set a budget alert first, and delete the resource groups
 4. Run the CD workflow, or wait for the next push.
 5. Clean up: `az group delete -n rg-incident-dev --yes` (and `rg-incident-prod`).
 
-Regions: dev goes to `AZURE_LOCATION` (default `eastasia`) and prod to `AZURE_LOCATION_PROD` (default `southeastasia`). They are different on purpose: a free trial subscription can only have one Container Apps environment per region. Optional: Put an email in `alertEmail` in `infra/main.*.bicepparam` to get the "too many failed requests in 5 minutes" alert.
+Regions: dev goes to `AZURE_LOCATION` (default `eastasia`) and prod to `AZURE_LOCATION_PROD` (default `southeastasia`). A free trial subscription allows only one Container Apps environment in total. With the repo variable `SHARE_CONTAINERAPPS_ENV=true`, prod runs its two apps in dev's environment; everything else (Event Hub, Storage, monitoring, APIM, identities) stays separate. Prod's container console logs then land in dev's Log Analytics workspace, while its traces still go to prod's Application Insights. On a normal subscription, leave the variable unset and each environment gets its own. Optional: Put an email in `alertEmail` in `infra/main.*.bicepparam` to get the "too many failed requests in 5 minutes" alert.
 
 ## Status
 

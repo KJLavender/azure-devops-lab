@@ -53,12 +53,23 @@ jobs:
       - name: Resource group
         run: az group create -n "$RG" -l "$LOCATION" --tags project=azure-devops-lab -o none
 
+      # 免費試用整個訂用帳戶只能有 1 個 Container Apps 環境。
+      # repo variable SHARE_CONTAINERAPPS_ENV=true 時，prod 改用 dev 的環境（其他資源照樣分開）。
+      - name: Shared Container Apps environment (free trial)
+        id: sharedenv
+        if: inputs.environment == 'prod' && vars.SHARE_CONTAINERAPPS_ENV == 'true'
+        run: |
+          id=$(az containerapp env show -g rg-incident-dev -n incident-dev-env --query id -o tsv)
+          loc=$(az containerapp env show -g rg-incident-dev -n incident-dev-env --query location -o tsv | tr -d ' ' | tr '[:upper:]' '[:lower:]')
+          [ -n "$id" ] || { echo "::error::dev Container Apps environment not found; deploy dev first"; exit 1; }
+          echo "params=existingContainerAppsEnvironmentId=$id existingContainerAppsEnvironmentLocation=$loc" >> "$GITHUB_OUTPUT"
+
       - name: What-if (preview changes)
         run: |
           az deployment group what-if -g "$RG" \
             -f infra/main.bicep -p infra/main.${{ inputs.environment }}.bicepparam \
             -p apiImage=${{ steps.img.outputs.api }} notifierImage=${{ steps.img.outputs.notifier }} \
-               appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }} \
+               appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }}                ${{ steps.sharedenv.outputs.params }} \
             --result-format ResourceIdOnly | tee whatif.txt
           { echo '### What-if (${{ inputs.environment }})'; echo '```'; cat whatif.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
@@ -68,7 +79,7 @@ jobs:
           az deployment group create -g "$RG" -n "cd-${{ github.run_id }}" \
             -f infra/main.bicep -p infra/main.${{ inputs.environment }}.bicepparam \
             -p apiImage=${{ steps.img.outputs.api }} notifierImage=${{ steps.img.outputs.notifier }} \
-               appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }} \
+               appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }}                ${{ steps.sharedenv.outputs.params }} \
             --query properties.outputs -o json > outputs.json
           echo "api_url=$(jq -r .apiUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
           echo "notifier_url=$(jq -r .notifierUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
