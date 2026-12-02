@@ -87,6 +87,7 @@ jobs:
             --query properties.outputs -o json > outputs.json
           echo "api_url=$(jq -r .apiUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
           echo "notifier_url=$(jq -r .notifierUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
+          echo "api_app=$(jq -r .apiAppName.value outputs.json)" >> "$GITHUB_OUTPUT"
 
       - name: Wait for /health and check version
         env:
@@ -94,16 +95,23 @@ jobs:
         run: |
           # 部署完成後，Container Apps 要等新 revision 準備好才把流量切過去，
           # 中間一小段時間打到的還是舊版。dev 縮到 0 時，第一次請求也要等容器開起來。
-          # 所以這裡等到「健康 + 版本號是這次的 commit」才算過，最多約 5 分鐘。
+          # 所以這裡等到下面三件事都成立才算過，最多約 5 分鐘：
+          #   1. 這次部署產生的最新 revision 已經 ready（只看網址不夠：新版壞掉時，舊版會繼續服務，
+          #      網址看起來一切正常，退版練習時就是這樣被騙過的）
+          #   2. 網址回的版本號是這次的 commit
+          #   3. /health 正常
           expected="${{ inputs.image_tag }}"
+          app="${{ steps.deploy.outputs.api_app }}"
           for i in $(seq 1 30); do
+            latest=$(az containerapp show -g "$RG" -n "$app" --query properties.latestRevisionName -o tsv)
+            ready=$(az containerapp show -g "$RG" -n "$app" --query properties.latestReadyRevisionName -o tsv)
             running=$(curl -sf "$API/" | jq -r .version 2>/dev/null || true)
-            if [ "$running" = "$expected" ] && curl -sf "$API/health" > /dev/null; then
-              echo "running version: $running (after $i check(s))"; exit 0
+            if [ "$latest" = "$ready" ] && [ "$running" = "$expected" ] && curl -sf "$API/health" > /dev/null; then
+              echo "revision $latest is ready, running version: $running (after $i check(s))"; exit 0
             fi
-            echo "waiting: running=${running:-none}, expected=$expected ($i)"; sleep 10
+            echo "waiting: latest=$latest ready=${ready:-none} running=${running:-none} expected=$expected ($i)"; sleep 10
           done
-          echo "::error::after ~5 minutes the API still serves ${running:-nothing}, expected $expected (or /health failed)"
+          echo "::error::after ~5 minutes: latest revision $latest is not ready (latest ready: ${ready:-none}), or version/health is wrong"
           exit 1
 
       - name: Smoke test

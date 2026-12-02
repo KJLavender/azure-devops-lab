@@ -16,16 +16,16 @@ KEY=$(az rest --method post \
   --query primaryKey -o tsv)
 
 echo "1) 不帶 key："
-code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/health")
+code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/")
 echo "   HTTP $code（預期 401）"
 
 echo "2) 帶 key："
-code=$(curl -s -o /dev/null -w "%{http_code}" -H "Ocp-Apim-Subscription-Key: $KEY" "$BASE/health")
+code=$(curl -s -o /dev/null -w "%{http_code}" -H "Ocp-Apim-Subscription-Key: $KEY" "$BASE/")
 echo "   HTTP $code（預期 200）"
 
 echo "3) 連打 15 次（限流是每分鐘 10 次）："
 for i in $(seq 1 15); do
-  printf "%s " "$(curl -s -o /dev/null -w "%{http_code}" -H "Ocp-Apim-Subscription-Key: $KEY" "$BASE/health")"
+  printf "%s " "$(curl -s -o /dev/null -w "%{http_code}" -H "Ocp-Apim-Subscription-Key: $KEY" "$BASE/")"
 done
 echo
 echo "   預期後面幾次是 429"
