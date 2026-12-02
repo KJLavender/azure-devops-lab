@@ -23,7 +23,10 @@ fi
 
 echo "Switching 100% traffic to $TARGET ..."
 start=$(date +%s)
-az containerapp revision activate -g "$RG" -n "$APP" --revision "$TARGET" -o none
+# 舊版本如果已經停用就先啟用；本來就是啟用狀態時 az 會報錯，略過即可
+if [[ "$(az containerapp revision show -g "$RG" -n "$APP" --revision "$TARGET" --query properties.active -o tsv)" != "true" ]]; then
+  az containerapp revision activate -g "$RG" -n "$APP" --revision "$TARGET" -o none
+fi
 az containerapp ingress traffic set -g "$RG" -n "$APP" --revision-weight "$TARGET=100" -o none
 
 URL="https://$(az containerapp show -g "$RG" -n "$APP" --query properties.configuration.ingress.fqdn -o tsv)"
