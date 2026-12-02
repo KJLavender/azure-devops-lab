@@ -69,13 +69,13 @@ var environmentId = useExistingEnvironment ? existingEnvironmentId : env.id
 var healthProbes = [
   {
     type: 'Liveness'
-    httpGet: { path: '/healthz', port: 8080 }
+    httpGet: { path: '/health', port: 8080 }
     initialDelaySeconds: 5
     periodSeconds: 10
   }
   {
     type: 'Readiness'
-    httpGet: { path: '/healthz', port: 8080 }
+    httpGet: { path: '/health', port: 8080 }
     initialDelaySeconds: 3
     periodSeconds: 5
   }
