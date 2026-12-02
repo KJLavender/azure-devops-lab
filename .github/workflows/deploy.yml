@@ -28,7 +28,8 @@ jobs:
     environment: ${{ inputs.environment }}
     env:
       RG: rg-incident-${{ inputs.environment }}
-      LOCATION: ${{ vars.AZURE_LOCATION || 'eastasia' }}
+      # dev、prod 放不同區域：免費試用的訂用帳戶，每個區域只能有 1 個 Container Apps 環境
+      LOCATION: ${{ inputs.environment == 'prod' && (vars.AZURE_LOCATION_PROD || 'southeastasia') || (vars.AZURE_LOCATION || 'eastasia') }}
     steps:
       - uses: actions/checkout@v7
         with:

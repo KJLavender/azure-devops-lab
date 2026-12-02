@@ -104,7 +104,7 @@ Azure charges by usage. Set a budget alert first, and delete the resource groups
 4. Run the CD workflow, or wait for the next push.
 5. Clean up: `az group delete -n rg-incident-dev --yes` (and `rg-incident-prod`).
 
-Optional: set the repo variable `AZURE_LOCATION` (default `eastasia`). Put an email in `alertEmail` in `infra/main.*.bicepparam` to get the "too many failed requests in 5 minutes" alert.
+Regions: dev goes to `AZURE_LOCATION` (default `eastasia`) and prod to `AZURE_LOCATION_PROD` (default `southeastasia`). They are different on purpose: a free trial subscription can only have one Container Apps environment per region. Optional: Put an email in `alertEmail` in `infra/main.*.bicepparam` to get the "too many failed requests in 5 minutes" alert.
 
 ## Status
 
