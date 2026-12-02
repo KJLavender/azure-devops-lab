@@ -48,7 +48,7 @@ Swapping the in-memory storage for a real database only means writing a new clas
 Needs the .NET 10 SDK.
 
 ```bash
-dotnet test                                   # 28 tests
+dotnet test                                   # 29 tests
 dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
@@ -84,7 +84,9 @@ Errors: bad input or broken JSON → 400, unknown id → 404, wrong status order
 restore → build → test → start the API and run the smoke test → build both images → check the container runs as non-root and `/health` answers. On `main` the images are also pushed to GitHub Container Registry (GHCR), tagged with the commit SHA.
 
 **CD** (`cd.yml` + `deploy.yml`), after CI passes on `main`:
-log in to Azure with OIDC → `what-if` (show what will change) → deploy Bicep → wait for `/health` → check the running version is the new commit → smoke test → check the Notifier got the events. `dev` deploys automatically. `prod` waits for a person to approve it in GitHub Environments.
+log in to Azure with OIDC → `what-if` (show what will change) → deploy the apps → wait until the new revision is ready, `/health` is OK and the running version is the new commit → smoke test → check the Notifier got the events → deploy APIM. `dev` deploys automatically. `prod` waits for a person to approve it in GitHub Environments.
+
+APIM goes last on purpose: it imports the API's OpenAPI document, so it must only run once the new version is really serving.
 
 **OIDC** means GitHub gives the workflow a short-lived token, and Azure trusts tokens from this repo only. The repo stores three IDs and no password, so there is nothing to rotate or leak.
 
@@ -92,7 +94,7 @@ log in to Azure with OIDC → `what-if` (show what will change) → deploy Bicep
 1. `scripts/rollback-revision.sh dev`: switch traffic back to the previous Container Apps revision. No rebuild.
 2. `git revert` the bad commit and let CD deploy again.
 
-To practice, run CD manually with `force_health_fail = true`. That deploys a version whose `/health` returns 503, and the workflow should fail at the health check.
+To practice, run CD manually with `force_health_fail = true`. That deploys a version whose `/health` returns 503, and the workflow should fail at the readiness check.
 
 ## Deploy to Azure
 
@@ -110,7 +112,7 @@ Regions: dev goes to `AZURE_LOCATION` (default `eastasia`) and prod to `AZURE_LO
 
 | Part | Status |
 |---|---|
-| Domain rules, API, Notifier, error handling | Done, covered by 28 tests |
+| Domain rules, API, Notifier, error handling | Done, covered by 29 tests |
 | Smoke test against the running API | Passed locally |
 | Publish output that the Dockerfile uses; version and `/health` switch | Checked locally |
 | Bicep (`lint`, `build`, both param files) | Compiles with no warnings |
@@ -118,7 +120,26 @@ Regions: dev goes to `AZURE_LOCATION` (default `eastasia`) and prod to `AZURE_LO
 | CI catches a bad PR | Tried in PR #2: removing the status rule made 3 tests fail and CI went red |
 | `main` is protected | Merging needs a PR with all three checks green. A direct push to `main` was tried and rejected |
 | Docker image build, non-root check, push to GHCR | Passed in GitHub Actions (container runs as UID 1654, `/health` OK, version = commit SHA) |
-| Deploy to Azure, OIDC, prod approval, rollback timing, APIM key and rate limit, Event Hub flow, alert | Written, **not yet run on Azure** |
+| Deploy to Azure with OIDC | Done. dev deploys on every merge; prod waited for approval and then deployed |
+| APIM | No key → 401. With key → 200. 15 calls in a row → 429 from about the 9th call (the Consumption tier counts approximately, so one 200 slipped in between) |
+| Event Hub flow | Every status change reached the Notifier |
+| Notifier stopped and restarted | Events sent while it was off were received after restart (it resumes from its checkpoint) |
+| Rollback 1: switch revision | 19 seconds (`scripts/rollback-revision.sh dev`) |
+| Rollback 2: `git revert` | 9 min 46 s from starting the revert to dev serving the fixed version: revert PR CI ≈ 1.5 min, waiting for `main` CI ≈ 1.5 min, CD ≈ 6.5 min |
+| A bad infra change | A wrong health probe path passed CI (tests don't cover Bicep), but CD stopped at dev because the new revision never became ready. prod was not touched and users kept getting the previous version |
+| Monitoring | `errors-per-hour.kql` and `trace-one-incident.kql` return data. One trace covers API request → Event Hub send → Notifier processing → checkpoint |
+| Failure alert email | Not set up (`alertEmail` is empty) |
+
+## What the first real deploy taught us
+
+Everything passed locally and in CI, but the first runs on Azure still failed in six ways. Each one was fixed in its own PR:
+
+1. **OIDC subject format.** New repos send `repo:<owner>@<id>/<repo>@<id>:environment:<env>`, not the older `repo:<owner>/<repo>:...`. The setup script now registers both.
+2. **Git Bash path rewriting.** On Windows, `--scope /subscriptions/...` was turned into a file path. The setup script sets `MSYS_NO_PATHCONV=1`.
+3. **Free trial limit.** Only one Container Apps environment per subscription, so prod shares dev's environment when `SHARE_CONTAINERAPPS_ENV=true`.
+4. **APIM and OpenAPI 3.1.** .NET 10 emits OpenAPI 3.1 by default and APIM rejected it. The API now serves 3.0, and a test pins it.
+5. **Traffic switches later than the deploy finishes.** Right after a deploy the old revision still served requests, so a one-time version check failed and APIM imported the old document. CD now waits, and deploys APIM last.
+6. **A broken version looked healthy.** In the rollback drill the platform kept serving the old revision, so URL checks passed. CD now also requires the newest revision to be ready.
 
 ## Known limits
 
