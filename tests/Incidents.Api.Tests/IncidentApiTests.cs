@@ -143,6 +143,16 @@ public class IncidentApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
 
         Assert.Contains("/incidents/{id}/resolve", json);
     }
+
+    [Fact]
+    public async Task OpenApi_document_is_version_3_0_so_APIM_can_parse_it()
+    {
+        var json = await _client.GetStringAsync("/openapi/v1.json");
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+
+        Assert.StartsWith("3.0", doc.RootElement.GetProperty("openapi").GetString());
+        Assert.DoesNotContain("\"null\"", json); // 3.1 才有的 type: ["null", ...]
+    }
 }
 
 public class HealthForceFailTests
