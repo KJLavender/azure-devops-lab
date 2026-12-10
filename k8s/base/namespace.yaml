@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: incidents
+  labels:
+    # restricted 是 Kubernetes 內建最嚴格的 Pod 安全等級，不符合的 Pod 會直接被拒絕建立
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/warn: restricted

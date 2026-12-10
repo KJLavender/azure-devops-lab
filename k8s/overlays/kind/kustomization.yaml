@@ -1,0 +1,18 @@
+# 給 kind（跑在 Docker 裡的本機 Kubernetes）用：image 是 CI 自己 build 再 kind load 進去的，
+# 不從 registry 拉
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+images:
+  - name: ghcr.io/kjlavender/incident-api
+    newTag: ci
+  - name: ghcr.io/kjlavender/incident-notifier
+    newTag: ci
+patches:
+  - target:
+      kind: Deployment
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
