@@ -37,6 +37,7 @@ src/
   Incidents.Notifier/        Reads Event Hub and records notifications.
 tests/                       xUnit tests for Domain, API and Notifier.
 infra/                       Bicep files for all Azure resources, plus KQL queries.
+k8s/                         Kubernetes manifests (kustomize): base, plus an overlay for kind.
 .github/workflows/           ci.yml, cd.yml, deploy.yml
 scripts/                     Smoke test, rollback, APIM check, OIDC setup.
 ```
@@ -81,7 +82,7 @@ Errors: bad input or broken JSON → 400, unknown id → 404, wrong status order
 ## Pipeline
 
 **CI** (`ci.yml`), on every PR and on `main`:
-restore → build → test → start the API and run the smoke test → build both images → check the container runs as non-root and `/health` answers. On `main` the images are also pushed to GitHub Container Registry (GHCR), tagged with the commit SHA.
+restore → build → test → start the API and run the smoke test → build both images → check the container runs as non-root and `/health` answers → deploy both images to a throwaway Kubernetes cluster and run the smoke test there (see below). On `main` the images are also pushed to GitHub Container Registry (GHCR), tagged with the commit SHA.
 
 **CD** (`cd.yml` + `deploy.yml`), after CI passes on `main`:
 log in to Azure with OIDC → `what-if` (show what will change) → deploy the apps → wait until the new revision is ready, `/health` is OK and the running version is the new commit → smoke test → check the Notifier got the events → deploy APIM. `dev` deploys automatically. `prod` waits for a person to approve it in GitHub Environments.
@@ -95,6 +96,27 @@ APIM goes last on purpose: it imports the API's OpenAPI document, so it must onl
 2. `git revert` the bad commit and let CD deploy again.
 
 To practice, run CD manually with `force_health_fail = true`. That deploys a version whose `/health` returns 503, and the workflow should fail at the readiness check.
+
+## Kubernetes (kind)
+
+The same two images also run on Kubernetes. `k8s/base` holds the manifests, and `k8s/overlays/kind` points them at images built locally instead of pulling from GHCR.
+
+In CI, the `Kubernetes (kind)` job starts a cluster inside the GitHub runner with [kind](https://kind.sigs.k8s.io/) (Kubernetes in Docker), loads both images, applies the manifests, waits for the rollout, then runs the smoke test through the Service and checks the running version equals the commit SHA. If anything fails it prints pods, events and logs.
+
+The `incidents` namespace uses the `restricted` Pod Security level, the strictest built-in one. Kubernetes refuses any pod that does not meet it, so each container must: run as non-root, block privilege escalation, drop all Linux capabilities, use the default seccomp profile, and keep its root filesystem read-only (only `/tmp` is writable). Each service runs 1 replica because data is in memory.
+
+Try it locally (needs Docker, kind and kubectl):
+
+```bash
+docker build -t ghcr.io/kjlavender/incident-api:ci --build-arg APP_VERSION=local -f src/Incidents.Api/Dockerfile .
+docker build -t ghcr.io/kjlavender/incident-notifier:ci -f src/Incidents.Notifier/Dockerfile .
+kind create cluster --name incidents
+kind load docker-image ghcr.io/kjlavender/incident-api:ci ghcr.io/kjlavender/incident-notifier:ci --name incidents
+kubectl apply -k k8s/overlays/kind
+kubectl -n incidents rollout status deployment/incident-api
+kubectl -n incidents port-forward svc/incident-api 5080:80 &
+bash scripts/smoke-test.sh http://localhost:5080
+```
 
 ## Deploy to Azure
 
