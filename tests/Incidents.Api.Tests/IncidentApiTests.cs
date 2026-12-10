@@ -57,6 +57,18 @@ public class IncidentApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
     }
 
     [Fact]
+    public async Task Demo_page_is_served_and_root_still_returns_the_version()
+    {
+        var page = await _client.GetAsync("/demo/");
+        Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+        Assert.Equal("text/html", page.Content.Headers.ContentType?.MediaType);
+        Assert.Contains("設備異常看板", await page.Content.ReadAsStringAsync());
+
+        var root = await _client.GetStringAsync("/");
+        Assert.Contains("\"service\":\"incident-api\"", root);
+    }
+
+    [Fact]
     public async Task Full_flow_Open_Assigned_Resolved()
     {
         var created = await ReportAsync();

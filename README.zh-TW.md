@@ -50,10 +50,12 @@ scripts/                     smoke test、退版、APIM 檢查、OIDC 設定
 需要 .NET 10 SDK。
 
 ```bash
-dotnet test                                   # 44 個測試
+dotnet test                                   # 45 個測試
 dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
+
+接著打開 <http://localhost:5080/demo/>，會看到一個簡單的看板：可以回報、指派、結案，也可以故意跳過步驟，看 API 怎麼擋。右邊會列出這個畫面送出的每個請求和回應的狀態碼。看板每 2 秒更新一次，所以從別的地方做的變更（curl，或 AI 透過 MCP）也會出現，並標成「外部」。
 
 沒有設定 Event Hub 的時候，API 只會把事件寫進 log。smoke test 跑起來長這樣：
 
@@ -94,6 +96,8 @@ API 拒絕時，工具會回一段白話的中文，說明哪裡不對、下一�
 - `APIM_SUBSCRIPTION_KEY`：有設定就會帶 `Ocp-Apim-Subscription-Key` header。
 
 log 都寫到 stderr，因為 stdout 是用來傳 MCP 訊息的。
+
+小技巧：把 <http://localhost:5080/demo/> 開在對話視窗旁邊，AI 每做一個動作，2 秒內就會出現在看板上。
 
 ## API
 
