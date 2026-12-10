@@ -35,7 +35,8 @@ src/
   Incidents.Contracts/       兩個服務共用的事件格式
   Incidents.Api/             HTTP 端點、/health、OpenAPI 文件
   Incidents.Notifier/        讀 Event Hub、記錄通知
-tests/                       Domain、API、Notifier 的 xUnit 測試
+  Incidents.Mcp/             MCP server，讓 AI 助手能把 API 當工具用
+tests/                       Domain、API、Notifier、MCP server 的 xUnit 測試
 infra/                       所有 Azure 資源的 Bicep，以及 KQL 查詢
 k8s/                         Kubernetes 設定檔（kustomize）：base 和給 kind 用的 overlay
 .github/workflows/           ci.yml、cd.yml、deploy.yml
@@ -49,7 +50,7 @@ scripts/                     smoke test、退版、APIM 檢查、OIDC 設定
 需要 .NET 10 SDK。
 
 ```bash
-dotnet test                                   # 29 個測試
+dotnet test                                   # 44 個測試
 dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
@@ -64,6 +65,35 @@ bash scripts/smoke-test.sh http://localhost:5080
   ok   Assigned → Resolved → HTTP 200
 All good.
 ```
+
+## 讓 AI 助手來操作（MCP）
+
+MCP（Model Context Protocol）是一種讓 AI 助手使用外部工具的標準。`src/Incidents.Mcp` 是一個小型的 MCP server：AI 助手把它啟動，透過 stdin/stdout 跟它溝通，它再用 HTTP 呼叫 Incident API。商業規則還是在 API 裡，所以 AI 也不能跳過步驟。
+
+| 工具 | 做什麼 | 標記 |
+|---|---|---|
+| `list_incidents` | 列出異常，可以只看某個狀態 | 唯讀 |
+| `get_incident` | 用 id 查一筆 | 唯讀 |
+| `report_incident` | 回報新異常（Open） | 會改資料 |
+| `assign_incident` | Open → Assigned | 會改資料 |
+| `resolve_incident` | Assigned → Resolved，結案後不能改回來 | 會改資料、不可復原 |
+
+唯讀的工具可以直接呼叫；其他的，AI 工具通常會先問過使用者。
+
+API 拒絕時，工具會回一段白話的中文，說明哪裡不對、下一步要做什麼。例如沒指派就結案，會收到「狀態順序不對 … 請先用 assign_incident 指派處理人」，AI 看到後會自己先指派再結案。
+
+在 VS Code 試：
+
+1. 先把 API 跑起來：`dotnet run --project src/Incidents.Api --urls http://localhost:5080`
+2. 打開 `.vscode/mcp.json`，按 `incidents` 上面的 **Start**。
+3. 在 Copilot Chat 切到 **Agent** 模式，例如輸入「回報機台 A3 溫度過高，然後幫我結案，原因是更換風扇」。
+
+設定（環境變數）：
+
+- `INCIDENT_API_URL`：API 的網址，預設 `http://localhost:5080`。也可以填 APIM 的網址加路徑，例如 `https://<apim>.azure-api.net/incidents-api`，路徑會保留。
+- `APIM_SUBSCRIPTION_KEY`：有設定就會帶 `Ocp-Apim-Subscription-Key` header。
+
+log 都寫到 stderr，因為 stdout 是用來傳 MCP 訊息的。
 
 ## API
 
@@ -134,7 +164,7 @@ Azure 照用量收費。先設預算警示，每次練完就把 Resource Group �
 
 | 項目 | 狀態 |
 |---|---|
-| Domain 規則、API、Notifier、錯誤處理 | 完成，29 個測試涵蓋 |
+| Domain 規則、API、Notifier、錯誤處理 | 完成，29 個測試涵蓋（MCP server 另外 15 個） |
 | 對跑起來的 API 做 smoke test | 本機通過 |
 | Dockerfile 用的 publish 產出、版本號和 `/health` 開關 | 本機確認過 |
 | Bicep（`lint`、`build`、兩個參數檔） | 編譯通過，沒有警告 |

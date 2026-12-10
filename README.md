@@ -35,7 +35,8 @@ src/
   Incidents.Contracts/       The event message format shared by both services.
   Incidents.Api/             HTTP endpoints, /health, OpenAPI document.
   Incidents.Notifier/        Reads Event Hub and records notifications.
-tests/                       xUnit tests for Domain, API and Notifier.
+  Incidents.Mcp/             MCP server, so AI assistants can call the API as tools.
+tests/                       xUnit tests for Domain, API, Notifier and the MCP server.
 infra/                       Bicep files for all Azure resources, plus KQL queries.
 k8s/                         Kubernetes manifests (kustomize): base, plus an overlay for kind.
 .github/workflows/           ci.yml, cd.yml, deploy.yml
@@ -49,7 +50,7 @@ Swapping the in-memory storage for a real database only means writing a new clas
 Needs the .NET 10 SDK.
 
 ```bash
-dotnet test                                   # 29 tests
+dotnet test                                   # 44 tests
 dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
@@ -64,6 +65,35 @@ Without Event Hub settings, the API just writes events to its log. Example smoke
   ok   Assigned → Resolved → HTTP 200
 All good.
 ```
+
+## Use it from an AI assistant (MCP)
+
+MCP (Model Context Protocol) is a standard way to give AI assistants tools. `src/Incidents.Mcp` is a small MCP server: the assistant starts it, talks to it over stdin/stdout, and the server calls the Incident API over HTTP. The business rules stay in the API, so the AI cannot skip a step either.
+
+| Tool | What it does | Marked as |
+|---|---|---|
+| `list_incidents` | List incidents, optionally only one status | read-only |
+| `get_incident` | Get one incident by id | read-only |
+| `report_incident` | Report a new incident (Open) | changes data |
+| `assign_incident` | Open → Assigned | changes data |
+| `resolve_incident` | Assigned → Resolved, cannot be undone | changes data, destructive |
+
+Read-only tools can be called without asking. For the others, AI clients usually ask the user first.
+
+When the API says no, the tool returns a plain Chinese message that says what went wrong and what to do next. For example, resolving an incident that was never assigned returns "狀態順序不對 … 請先用 assign_incident 指派處理人" (wrong order, assign it first), and the assistant then assigns it and tries again.
+
+Try it in VS Code:
+
+1. Start the API: `dotnet run --project src/Incidents.Api --urls http://localhost:5080`
+2. Open `.vscode/mcp.json` and click **Start** above `incidents`.
+3. In Copilot Chat, switch to **Agent** mode and ask, for example, "Report that machine A3 is overheating, then close it as fixed."
+
+Settings (environment variables):
+
+- `INCIDENT_API_URL`: where the API is. Default `http://localhost:5080`. It can also be an APIM URL with a path, such as `https://<apim>.azure-api.net/incidents-api`; the path is kept.
+- `APIM_SUBSCRIPTION_KEY`: sent as `Ocp-Apim-Subscription-Key` when set.
+
+Logs go to stderr, because stdout carries the MCP messages.
 
 ## API
 
@@ -134,7 +164,7 @@ Regions: dev goes to `AZURE_LOCATION` (default `eastasia`) and prod to `AZURE_LO
 
 | Part | Status |
 |---|---|
-| Domain rules, API, Notifier, error handling | Done, covered by 29 tests |
+| Domain rules, API, Notifier, error handling | Done, covered by 29 tests (plus 15 for the MCP server) |
 | Smoke test against the running API | Passed locally |
 | Publish output that the Dockerfile uses; version and `/health` switch | Checked locally |
 | Bicep (`lint`, `build`, both param files) | Compiles with no warnings |

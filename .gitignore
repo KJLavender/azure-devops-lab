@@ -19,7 +19,9 @@ plan.md
 plans/
 
 # Editor / OS
-.vscode/
+.vscode/*
+# MCP server 設定要給大家用，所以放行
+!.vscode/mcp.json
 .idea/
 .DS_Store
 Thumbs.db
