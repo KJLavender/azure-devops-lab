@@ -1,0 +1,12 @@
+{
+  "servers": {
+    "incidents": {
+      "type": "stdio",
+      "command": "dotnet",
+      "args": ["run", "--project", "${workspaceFolder}/src/Incidents.Mcp"],
+      "env": {
+        "INCIDENT_API_URL": "http://localhost:5080"
+      }
+    }
+  }
+}
