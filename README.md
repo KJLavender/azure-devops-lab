@@ -50,10 +50,12 @@ Swapping the in-memory storage for a real database only means writing a new clas
 Needs the .NET 10 SDK.
 
 ```bash
-dotnet test                                   # 44 tests
+dotnet test                                   # 45 tests
 dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
+
+Then open <http://localhost:5080/demo/> for a simple board: report incidents, assign and resolve them, and try to skip a step to see the API refuse it. The right side lists every request the page sent and the status code it got back. The board refreshes every 2 seconds, so changes made elsewhere (curl, or an AI assistant through MCP) show up too, marked as external.
 
 Without Event Hub settings, the API just writes events to its log. Example smoke test output:
 
@@ -94,6 +96,8 @@ Settings (environment variables):
 - `APIM_SUBSCRIPTION_KEY`: sent as `Ocp-Apim-Subscription-Key` when set.
 
 Logs go to stderr, because stdout carries the MCP messages.
+
+Tip: keep <http://localhost:5080/demo/> open next to the chat. Each change the assistant makes appears on the board within 2 seconds.
 
 ## API
 

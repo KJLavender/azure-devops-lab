@@ -24,6 +24,10 @@ if (!string.IsNullOrWhiteSpace(builder.Configuration["APPLICATIONINSIGHTS_CONNEC
 var app = builder.Build();
 
 app.UseExceptionHandler();
+// /demo/ 是給展示用的看板（wwwroot/demo/index.html），直接呼叫同一個 API。
+// /demo 會自動轉到 /demo/；根目錄 / 沒有 index.html，所以還是回傳版本資訊。
+app.UseDefaultFiles();
+app.UseStaticFiles();
 app.MapOpenApi();
 app.MapHealthChecks("/health");
 
