@@ -55,7 +55,15 @@ dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
 
-接著打開 <http://localhost:5080/demo/>，會看到一個簡單的看板：可以回報、指派、結案，也可以故意跳過步驟，看 API 怎麼擋。右邊會列出這個畫面送出的每個請求和回應的狀態碼。看板每 2 秒更新一次，所以從別的地方做的變更（curl，或 AI 透過 MCP）也會出現，並標成「外部」。
+### Demo 看板
+
+最快的方式：Windows 在 repo 根目錄雙擊 `demo.cmd`（macOS / Linux 跑 `bash scripts/demo.sh`）。它會建置 API、在 port 5080 啟動，然後打開 <http://localhost:5080/demo/>。關掉視窗或按 Ctrl+C 就停止。資料存在記憶體，每次啟動都是乾淨的。
+
+看板分成三塊：
+
+- **設備監控（模擬）**：四台機台每秒回報一次溫度。按「模擬過熱」溫度就會往上升，超過 90°C 監控會自己呼叫 `POST /incidents` 開單。同一台機台同時只會有一張還沒結案的單，結案後機台會降回正常溫度。也可以打開「自動隨機出狀況」，讓機台隨機出問題。在真的工廠裡，這一塊會是設備自動化或監控系統，呼叫的是同一支 API。
+- **異常看板**：Open / Assigned / Resolved 三欄。可以指派、結案，也可以人工回報，或按「直接結案（會被擋）」故意跳步，看 API 回 409 擋下。
+- **API 呼叫紀錄**：這個畫面送出的每個請求和回應碼。看板每 2 秒更新一次，所以從別的地方做的變更（curl，或 AI 透過 MCP）也會出現，並標成「外部」。
 
 沒有設定 Event Hub 的時候，API 只會把事件寫進 log。smoke test 跑起來長這樣：
 

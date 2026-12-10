@@ -5,7 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>設備異常看板</title>
 <link rel="icon" href="data:,">
-<!-- Demo 用的看板：直接呼叫同一個 API，不需要另外的前端伺服器，也不載入任何外部資源（離線也能用）。 -->
+<!--
+  Demo 用的看板：直接呼叫同一個 API，不需要另外的前端伺服器，也不載入任何外部資源（離線也能用）。
+  上方的「設備監控」是模擬器：在瀏覽器裡模擬幾台機台的溫度，超過門檻就呼叫 POST /incidents 自動開單。
+  實際工廠裡，這一段會是設備自動化或監控系統，呼叫的是同一支 API。
+-->
 <style>
   :root {
     --bg: #f4f6f9;
@@ -23,6 +27,10 @@
     --resolved-soft: #e2f4ea;
     --bad: #b42318;
     --bad-soft: #fde8e6;
+    --auto: #0e7c86;
+    --auto-soft: #e0f2f3;
+    --ext: #6b3fb5;
+    --ext-soft: #efe7fb;
     --radius: 10px;
   }
   * { box-sizing: border-box; }
@@ -58,12 +66,8 @@
     padding: 10px 24px; font-size: 14px; color: var(--muted);
   }
   .flow .st { padding: 2px 10px; border-radius: 6px; font-weight: 600; white-space: nowrap; }
+  .flow .src { background: var(--auto-soft); color: var(--auto); }
   .flow .note { margin-left: 8px; }
-  @media (max-width: 760px) {
-    header, .flow, main { padding-left: 16px; padding-right: 16px; }
-    .chips { margin-left: 0; }
-    .flow .note { flex-basis: 100%; text-align: center; margin-left: 0; }
-  }
 
   main {
     display: grid;
@@ -73,11 +77,44 @@
   }
   @media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
 
-  .report {
-    display: flex; gap: 10px; flex-wrap: wrap;
-    padding: 14px; margin-bottom: 16px;
+  .panel {
     background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    margin-bottom: 16px;
   }
+  .panel-head {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 10px 14px; border-bottom: 1px solid var(--line);
+  }
+  .panel-head h2 { margin: 0; font-size: 16px; }
+  .panel-head .hint { color: var(--muted); font-size: 13px; }
+  .switch { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-size: 14px; color: var(--muted); cursor: pointer; }
+  .switch input { width: 16px; height: 16px; accent-color: var(--auto); }
+
+  /* 設備監控 */
+  .machines { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding: 12px; }
+  @media (max-width: 1300px) and (min-width: 1101px) { .machines { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 760px) { .machines { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .machine { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+  .machine.alarm { border-color: var(--bad); background: #fffafa; }
+  .m-name { display: flex; align-items: baseline; gap: 6px; }
+  .m-name b { font-family: Consolas, monospace; font-size: 15px; }
+  .m-name span { color: var(--muted); font-size: 13px; }
+  .m-temp { font-size: 28px; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
+  .m-temp small { font-size: 14px; font-weight: 600; color: var(--muted); margin-left: 2px; }
+  .m-temp.warn { color: var(--open); }
+  .m-temp.hot { color: var(--bad); }
+  .bar { position: relative; height: 6px; border-radius: 3px; background: var(--bg); overflow: visible; }
+  .bar i { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 3px; background: var(--resolved); transition: width .6s, background-color .6s; }
+  .bar i.warn { background: var(--open); }
+  .bar i.hot { background: var(--bad); }
+  .bar u { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--ink); opacity: .5; }
+  .m-status { font-size: 13px; font-weight: 600; padding: 1px 8px; border-radius: 4px; align-self: flex-start; }
+  .m-status.ok { background: var(--resolved-soft); color: var(--resolved); }
+  .m-status.warn { background: var(--open-soft); color: var(--open); }
+  .m-status.bad { background: var(--bad-soft); color: var(--bad); }
+  .m-status.work { background: var(--assigned-soft); color: var(--assigned); }
+
+  .report { display: flex; gap: 10px; flex-wrap: wrap; padding: 12px 14px; }
   .report input { flex: 1 1 200px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; }
   .report input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
 
@@ -85,7 +122,8 @@
     padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line);
     background: var(--panel); color: var(--ink); cursor: pointer; white-space: nowrap;
   }
-  .btn:hover { border-color: var(--accent); }
+  .btn:hover:not(:disabled) { border-color: var(--accent); }
+  .btn:disabled { opacity: .45; cursor: default; }
   .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   .btn.primary:hover { filter: brightness(1.08); }
   .btn.ghost-bad { color: var(--bad); border-style: dashed; }
@@ -95,7 +133,7 @@
   @media (max-width: 760px) { .board { grid-template-columns: 1fr; } }
   .col {
     background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
-    min-height: 360px; display: flex; flex-direction: column;
+    min-height: 300px; display: flex; flex-direction: column;
   }
   .col h2 {
     margin: 0; padding: 12px 14px; font-size: 16px;
@@ -125,11 +163,13 @@
   .card .inline { display: flex; gap: 6px; margin-top: 10px; }
   .card .inline input { flex: 1; min-width: 0; padding: 4px 8px; border: 1px solid var(--line); border-radius: 6px; }
   .card.flash { animation: flash 2.4s ease-out; }
-  .card .tag {
-    display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 4px;
-    font-size: 12px; font-weight: 600; background: #efe7fb; color: #6b3fb5; vertical-align: 1px;
-  }
   @keyframes flash { 0% { box-shadow: 0 0 0 4px #b99af0; } 100% { box-shadow: 0 0 0 0 transparent; } }
+  .tag {
+    display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 4px;
+    font-size: 12px; font-weight: 600; vertical-align: 1px; white-space: nowrap;
+  }
+  .tag.ext { background: var(--ext-soft); color: var(--ext); }
+  .tag.auto { background: var(--auto-soft); color: var(--auto); }
 
   aside {
     background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
@@ -146,15 +186,19 @@
   .log .req { font-family: Consolas, monospace; font-size: 13px; word-break: break-all; }
   .code {
     margin-left: auto; padding: 0 7px; border-radius: 4px; font-weight: 700; font-size: 12px;
-    font-family: Consolas, monospace;
+    font-family: Consolas, monospace; white-space: nowrap;
   }
   .code.ok { background: var(--resolved-soft); color: var(--resolved); }
   .code.bad { background: var(--bad-soft); color: var(--bad); }
-  .code.ext { background: #efe7fb; color: #6b3fb5; }
+  .code.ext { background: var(--ext-soft); color: var(--ext); }
   .log .msg { margin-top: 2px; }
   .log li.bad .msg { color: var(--bad); }
   .log .hint { color: var(--muted); font-size: 13px; }
+
   @media (max-width: 760px) {
+    header, .flow, main { padding-left: 16px; padding-right: 16px; }
+    .chips { margin-left: 0; }
+    .flow .note { flex-basis: 100%; text-align: center; margin-left: 0; }
     .col { min-height: 0; }
     aside { position: static; max-height: 420px; }
   }
@@ -171,6 +215,7 @@
 </header>
 
 <div class="flow" aria-label="狀態流程">
+  <span class="st src">設備監控 / 人工回報</span> →
   <span class="st" style="background:var(--open-soft);color:var(--open)">Open 待處理</span> →
   <span class="st" style="background:var(--assigned-soft);color:var(--assigned)">Assigned 處理中</span> →
   <span class="st" style="background:var(--resolved-soft);color:var(--resolved)">Resolved 已結案</span>
@@ -179,11 +224,22 @@
 
 <main>
   <section>
-    <form class="report" id="report">
-      <input id="title" placeholder="異常標題，例如：機台 A3 溫度過高" autocomplete="off">
-      <input id="desc" placeholder="說明（可不填）" autocomplete="off">
-      <button class="btn primary" type="submit">回報異常</button>
-    </form>
+    <div class="panel">
+      <div class="panel-head">
+        <h2>設備監控（模擬）</h2>
+        <span class="hint">每秒讀一次溫度，超過 <b>90°C</b> 自動呼叫 API 開單；結案後機台恢復正常</span>
+        <label class="switch"><input type="checkbox" id="auto"> 自動隨機出狀況</label>
+      </div>
+      <div class="machines" id="machines"></div>
+    </div>
+
+    <div class="panel">
+      <form class="report" id="report">
+        <input id="title" placeholder="人工回報：異常標題，例如 產線 2 輸送帶異音" autocomplete="off">
+        <input id="desc" placeholder="說明（可不填）" autocomplete="off">
+        <button class="btn primary" type="submit">人工回報</button>
+      </form>
+    </div>
 
     <div class="board">
       <div class="col" data-status="Open"><h2>Open 待處理 <span class="count">0</span></h2><div class="cards"></div></div>
@@ -194,7 +250,7 @@
 
   <aside>
     <h2>API 呼叫紀錄 <small>這個畫面送出的請求，以及別處的變更</small></h2>
-    <ul class="log" id="log"><li class="hint">還沒有紀錄。回報一筆異常試試看。</li></ul>
+    <ul class="log" id="log"><li class="hint">還沒有紀錄。按一台機台的「模擬過熱」試試看。</li></ul>
   </aside>
 </main>
 
@@ -203,35 +259,37 @@
   const $ = (s, el = document) => el.querySelector(s);
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const hhmmss = d => new Date(d).toLocaleTimeString("zh-TW", { hour12: false });
-  const STATUS_ZH = { Open: "Open 待處理", Assigned: "Assigned 處理中", Resolved: "Resolved 已結案" };
 
-  let known = new Map();      // id → updatedAt，上一次看到的狀態，用來找出「不是這個畫面做的」變更
-  let busy = 0;               // 這個畫面正在送請求時，不把變更算成外部變更
+  const AUTO_PREFIX = "設備監控自動回報";
+  let incidents = [];          // 最近一次從 API 拿到的清單
+  let known = new Map();       // id → updatedAt，用來找出「不是這個畫面做的」變更
+  let busy = 0;                // 這個畫面正在送請求時，不把變更算成外部變更
   let firstLoad = true;
   const flashIds = new Set();
   const externalIds = new Set();
-  const openForm = new Map(); // id → "assign" | "resolve"，卡片上展開中的輸入框
+  const openForm = new Map();  // id → "assign" | "resolve"，卡片上展開中的輸入框
 
-  // ---- 紀錄 ----
+  // ---------------- 紀錄 ----------------
   const logEl = $("#log");
-  function log({ method, path, status, message, kind }) {
+  function log({ method, path, status, message, kind, via }) {
     if (logEl.querySelector(".hint")) logEl.innerHTML = "";
     const li = document.createElement("li");
     const ok = status && status < 400;
-    li.className = kind === "ext" ? "" : ok ? "" : "bad";
+    li.className = kind === "ext" || ok ? "" : "bad";
     const codeClass = kind === "ext" ? "ext" : ok ? "ok" : "bad";
     const codeText = kind === "ext" ? "外部" : status ? status : "ERR";
     li.innerHTML =
       `<div class="row"><span class="time">${hhmmss(Date.now())}</span>` +
       `<span class="req">${esc(method)} ${esc(path)}</span>` +
+      (via ? `<span class="tag auto">${esc(via)}</span>` : "") +
       `<span class="code ${codeClass}">${esc(codeText)}</span></div>` +
       (message ? `<div class="msg">${esc(message)}</div>` : "");
     logEl.prepend(li);
     while (logEl.children.length > 60) logEl.lastChild.remove();
   }
 
-  // ---- 呼叫 API ----
-  async function call(method, path, body) {
+  // ---------------- 呼叫 API ----------------
+  async function call(method, path, body, via) {
     busy++;
     try {
       const res = await fetch(path, {
@@ -245,13 +303,13 @@
       if (!res.ok) {
         const detail = data?.detail || data?.title || text || res.statusText;
         const why = res.status === 409 ? "後端擋下了：" : res.status === 400 ? "輸入不正確：" : "";
-        log({ method, path, status: res.status, message: why + detail });
+        log({ method, path, status: res.status, message: why + detail, via });
         return null;
       }
-      log({ method, path, status: res.status, message: summary(method, path, data) });
+      log({ method, path, status: res.status, message: summary(method, path, data), via });
       return data;
     } catch (e) {
-      log({ method, path, status: 0, message: "連不到 API：" + e.message });
+      log({ method, path, status: 0, message: "連不到 API：" + e.message, via });
       return null;
     } finally {
       await refresh(true);
@@ -267,7 +325,118 @@
     return "";
   }
 
-  // ---- 畫面 ----
+  // ---------------- 設備監控（模擬） ----------------
+  const THRESHOLD = 90, MIN = 60, MAX = 100;
+  const machines = [
+    { id: "EQ-A3", name: "蝕刻機", base: 74 },
+    { id: "EQ-B7", name: "薄膜沉積", base: 71 },
+    { id: "EQ-C1", name: "黃光曝光", base: 68 },
+    { id: "EQ-D2", name: "CMP 研磨", base: 76 },
+  ].map(m => ({ ...m, temp: m.base + Math.random() * 2 - 1, mode: "normal", incidentId: null, reporting: false }));
+
+  const machinesEl = $("#machines");
+  machinesEl.innerHTML = machines.map(m => `
+    <div class="machine" data-machine="${m.id}">
+      <div class="m-name"><b>${m.id}</b><span>${esc(m.name)}</span></div>
+      <div class="m-temp"><span class="v">--</span><small>°C</small></div>
+      <div class="bar"><i></i><u style="left:${(THRESHOLD - MIN) / (MAX - MIN) * 100}%" title="門檻 ${THRESHOLD}°C"></u></div>
+      <span class="m-status ok">正常</span>
+      <button class="btn small" type="button" data-heat="${m.id}">模擬過熱</button>
+    </div>`).join("");
+
+  // 這台機台最近一張單（標題以機台代號開頭）
+  const latestFor = m => incidents
+    .filter(i => i.title.startsWith(m.id + " "))
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))[0];
+  const isActive = i => i && (i.status === "Open" || i.status === "Assigned");
+
+  function tick() {
+    for (const m of machines) {
+      const inc = latestFor(m);
+
+      // 頁面重新整理後，從還沒結案的自動開單恢復「過熱中」的狀態
+      if (m.mode === "normal" && isActive(inc) && inc.description.startsWith(AUTO_PREFIX)) {
+        m.mode = "hot"; m.incidentId = inc.id; m.temp = Math.max(m.temp, THRESHOLD + 3);
+      }
+      // 自動開的那張單結案了 → 修好了，開始降溫
+      if (m.mode === "hot" && m.incidentId && inc && inc.id === m.incidentId && inc.status === "Resolved") {
+        m.mode = "cooling";
+      }
+      // API 重開、單不見了 → 回到正常
+      if (m.mode !== "normal" && m.incidentId && !incidents.some(i => i.id === m.incidentId)) {
+        m.mode = "cooling"; m.incidentId = null;
+      }
+
+      if (m.mode === "hot") {
+        const cap = 95 + Math.random() * 3;
+        m.temp = m.temp < cap ? m.temp + 2.5 + Math.random() * 1.5 : cap - Math.random();
+      } else if (m.mode === "cooling") {
+        m.temp -= 3;
+        if (m.temp <= m.base + 1) { m.mode = "normal"; m.incidentId = null; }
+      } else {
+        m.temp += (m.base - m.temp) * 0.3 + (Math.random() - 0.5) * 1.2;
+      }
+
+      // 超過門檻、還沒開單 → 呼叫 API 自動開單（同一台機台只會有一張還沒結案的單）
+      if (m.mode === "hot" && m.temp >= THRESHOLD && !m.incidentId && !m.reporting && !isActive(inc)) {
+        report(m);
+      }
+      draw(m, inc);
+    }
+    maybeRandomFault();
+  }
+
+  async function report(m) {
+    m.reporting = true;
+    const t = m.temp.toFixed(1);
+    const created = await call("POST", "/incidents", {
+      title: `${m.id} ${m.name} 溫度過高`,
+      description: `${AUTO_PREFIX}：溫度 ${t}°C，超過門檻 ${THRESHOLD}°C`
+    }, "設備監控 " + m.id);
+    if (created) m.incidentId = created.id;
+    m.reporting = false;
+  }
+
+  function draw(m, inc) {
+    const el = machinesEl.querySelector(`[data-machine="${m.id}"]`);
+    const level = m.temp >= THRESHOLD ? "hot" : m.temp >= THRESHOLD - 5 ? "warn" : "";
+    const tempEl = $(".m-temp", el);
+    tempEl.className = "m-temp " + level;
+    $(".v", tempEl).textContent = m.temp.toFixed(1);
+    const bar = $(".bar i", el);
+    bar.className = level;
+    bar.style.width = Math.min(100, Math.max(0, (m.temp - MIN) / (MAX - MIN) * 100)) + "%";
+
+    let cls = "ok", text = "正常";
+    if (isActive(inc)) {
+      const how = inc.description.startsWith(AUTO_PREFIX) ? "已自動開單" : "已開單";
+      if (inc.status === "Open") { cls = "bad"; text = `${how}・待指派`; }
+      else { cls = "work"; text = `處理中：${inc.assignedTo}`; }
+    } else if (m.mode === "hot") { cls = "warn"; text = "溫度上升中"; }
+    else if (m.mode === "cooling") { cls = "ok"; text = "已修復，降溫中"; }
+    const st = $(".m-status", el);
+    st.className = "m-status " + cls;
+    st.textContent = text;
+    el.classList.toggle("alarm", m.mode === "hot");
+    $("button", el).disabled = m.mode !== "normal" || isActive(inc);
+  }
+
+  // 自動隨機出狀況：同一時間最多一台在過熱，平均約 25 秒一次
+  function maybeRandomFault() {
+    if (!$("#auto").checked) return;
+    if (machines.some(m => m.mode !== "normal")) return;
+    if (Math.random() > 1 / 25) return;
+    const candidates = machines.filter(m => !isActive(latestFor(m)));
+    if (candidates.length) candidates[Math.floor(Math.random() * candidates.length)].mode = "hot";
+  }
+
+  machinesEl.addEventListener("click", e => {
+    const id = e.target.closest("button[data-heat]")?.dataset.heat;
+    const m = machines.find(x => x.id === id);
+    if (m && m.mode === "normal") { m.mode = "hot"; tick(); }
+  });
+
+  // ---------------- 看板 ----------------
   async function refresh(fromThisPage = false) {
     let list;
     try {
@@ -276,7 +445,6 @@
       list = await res.json();
     } catch { return; }
 
-    const next = new Map(list.map(i => [i.id, i.updatedAt]));
     if (!firstLoad && !fromThisPage && busy === 0) {
       for (const i of list) {
         const before = known.get(i.id);
@@ -289,17 +457,17 @@
                           : `新增「${i.title}」`
         });
       }
-    } else if (fromThisPage) {
-      for (const i of list) if (known.get(i.id) !== i.updatedAt && !firstLoad) flashIds.add(i.id);
+    } else if (fromThisPage && !firstLoad) {
+      for (const i of list) if (known.get(i.id) !== i.updatedAt) flashIds.add(i.id);
     }
-    known = next;
+    known = new Map(list.map(i => [i.id, i.updatedAt]));
+    incidents = list;
     firstLoad = false;
     render(list);
   }
 
   function render(list) {
-    // 新的在上面
-    list.sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));
+    list = [...list].sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt));   // 新的在上面
     for (const col of document.querySelectorAll(".col")) {
       const status = col.dataset.status;
       const items = list.filter(i => i.status === status);
@@ -309,9 +477,7 @@
       // 正在輸入的卡片不要重畫，避免打字打到一半被清掉
       const active = document.activeElement;
       const typing = active?.tagName === "INPUT" ? active.closest(".card")?.dataset.id : undefined;
-      if (typing && items.some(i => i.id === typing) && box.querySelector(`[data-id="${typing}"]`)) {
-        continue;
-      }
+      if (typing && items.some(i => i.id === typing) && box.querySelector(`[data-id="${typing}"]`)) continue;
 
       box.innerHTML = items.length ? items.map(card).join("") : `<div class="empty">目前沒有</div>`;
     }
@@ -324,7 +490,9 @@
 
   function card(i) {
     const form = openForm.get(i.id);
-    const ext = externalIds.has(i.id) ? `<span class="tag">外部</span>` : "";
+    const tags =
+      (i.description.startsWith(AUTO_PREFIX) ? `<span class="tag auto">設備監控</span>` : "") +
+      (externalIds.has(i.id) ? `<span class="tag ext">外部</span>` : "");
     let meta = `建立 ${hhmmss(i.createdAt)}`;
     if (i.assignedTo) meta += ` ・ 處理人 <b>${esc(i.assignedTo)}</b>`;
     if (i.resolution) meta += `<br>處理結果 <b>${esc(i.resolution)}</b>`;
@@ -332,37 +500,37 @@
     let actions = "";
     if (i.status === "Open") {
       actions = form === "assign"
-        ? inline(i.id, "assign", "處理人，例如 Alice", "指派")
+        ? inline("assign", "處理人，例如 Alice", "指派")
         : `<div class="actions">
              <button class="btn small" data-act="show-assign">指派</button>
              <button class="btn small ghost-bad" data-act="skip" title="故意跳過指派，看後端會不會擋">直接結案（會被擋）</button>
            </div>`;
     } else if (i.status === "Assigned") {
       actions = form === "resolve"
-        ? inline(i.id, "resolve", "處理結果，例如 更換風扇", "結案")
+        ? inline("resolve", "處理結果，例如 更換冷卻風扇", "結案")
         : `<div class="actions"><button class="btn small" data-act="show-resolve">結案</button></div>`;
     }
     return `<div class="card" data-id="${esc(i.id)}" style="--c:var(--${i.status.toLowerCase()})">
-      <div class="t">${esc(i.title)}${ext}</div>
+      <div class="t">${esc(i.title)}${tags}</div>
       ${i.description ? `<div class="d">${esc(i.description)}</div>` : ""}
       <div class="meta">${meta}</div>
       ${actions}
     </div>`;
   }
 
-  const inline = (id, act, placeholder, label) =>
+  const inline = (act, placeholder, label) =>
     `<form class="inline" data-act="${act}">
        <input placeholder="${esc(placeholder)}" autocomplete="off">
        <button class="btn small primary" type="submit">${label}</button>
        <button class="btn small" type="button" data-act="cancel">取消</button>
      </form>`;
 
-  // ---- 事件 ----
+  // ---------------- 事件 ----------------
   $("#report").addEventListener("submit", async e => {
     e.preventDefault();
     const title = $("#title").value.trim();
     const description = $("#desc").value.trim();
-    const created = await call("POST", "/incidents", { title, description: description || null });
+    const created = await call("POST", "/incidents", { title, description: description || null }, "人工回報");
     if (created) { $("#title").value = ""; $("#desc").value = ""; }
     $("#title").focus();
   });
@@ -400,7 +568,7 @@
     await refresh(true);
   });
 
-  // ---- 版本與健康狀態 ----
+  // ---------------- 版本與健康狀態 ----------------
   async function status() {
     try {
       const [h, v] = await Promise.all([fetch("/health"), fetch("/")]);
@@ -416,9 +584,10 @@
     }
   }
 
-  refresh();
+  refresh().then(tick);
   status();
   setInterval(() => { if (busy === 0) refresh(); }, 2000);
+  setInterval(tick, 1000);
   setInterval(status, 5000);
 })();
 </script>
