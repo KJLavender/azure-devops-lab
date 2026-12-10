@@ -121,3 +121,77 @@ jobs:
             ${{ steps.img.outputs.name }}:latest
           build-args: APP_VERSION=${{ github.sha }}
           cache-from: type=gha,scope=${{ matrix.service }}
+
+  kubernetes:
+    # 在 GitHub runner 上用 kind 開一個臨時的 Kubernetes 叢集，把兩個服務部署上去再跑 smoke test
+    name: Kubernetes (kind)
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build API image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: src/Incidents.Api/Dockerfile
+          load: true
+          tags: ghcr.io/kjlavender/incident-api:ci
+          build-args: APP_VERSION=${{ github.sha }}
+          cache-from: type=gha,scope=api
+
+      - name: Build Notifier image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: src/Incidents.Notifier/Dockerfile
+          load: true
+          tags: ghcr.io/kjlavender/incident-notifier:ci
+          build-args: APP_VERSION=${{ github.sha }}
+          cache-from: type=gha,scope=notifier
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1.15.2
+        with:
+          cluster_name: incidents
+
+      - name: Load images into the cluster
+        run: |
+          kind load docker-image ghcr.io/kjlavender/incident-api:ci --name incidents
+          kind load docker-image ghcr.io/kjlavender/incident-notifier:ci --name incidents
+
+      - name: Deploy
+        run: |
+          kubectl apply -k k8s/overlays/kind
+          kubectl -n incidents rollout status deployment/incident-api --timeout=180s
+          kubectl -n incidents rollout status deployment/incident-notifier --timeout=180s
+
+      - name: Smoke test through the Service
+        run: |
+          kubectl -n incidents port-forward svc/incident-api 5080:80 > /tmp/port-forward.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:5080/health && break; sleep 1; done
+          bash scripts/smoke-test.sh http://localhost:5080
+
+          version=$(curl -s http://localhost:5080/ | sed -E 's/.*"version":"([^"]*)".*/\1/')
+          echo "running version = $version"
+          if [ "$version" != "${{ github.sha }}" ]; then
+            echo "::error::expected version ${{ github.sha }}, got $version"; exit 1
+          fi
+
+      - name: Notifier health
+        run: |
+          kubectl -n incidents port-forward svc/incident-notifier 5081:80 > /tmp/port-forward-notifier.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:5081/health && break; sleep 1; done
+          curl -sf http://localhost:5081/health
+
+      - name: Dump cluster state
+        if: failure()
+        run: |
+          kubectl -n incidents get all -o wide || true
+          kubectl -n incidents get events --sort-by=.lastTimestamp || true
+          kubectl -n incidents describe pods || true
+          kubectl -n incidents logs deployment/incident-api --all-containers || true
+          kubectl -n incidents logs deployment/incident-notifier --all-containers || true
+          cat /tmp/port-forward*.log || true

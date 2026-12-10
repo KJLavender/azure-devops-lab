@@ -38,6 +38,7 @@ src/
   Incidents.Mcp/             MCP server，讓 AI 助手能把 API 當工具用
 tests/                       Domain、API、Notifier、MCP server 的 xUnit 測試
 infra/                       所有 Azure 資源的 Bicep，以及 KQL 查詢
+k8s/                         Kubernetes 設定檔（kustomize）：base 和給 kind 用的 overlay
 .github/workflows/           ci.yml、cd.yml、deploy.yml
 scripts/                     smoke test、退版、APIM 檢查、OIDC 設定
 ```
@@ -111,7 +112,7 @@ log 都寫到 stderr，因為 stdout 是用來傳 MCP 訊息的。
 ## 自動化流程
 
 **CI**（`ci.yml`），每個 PR 和 `main` 都會跑：
-restore → build → 測試 → 把 API 跑起來做 smoke test → build 兩個 image → 檢查 container 不是用 root 跑、`/health` 有回應。如果是 `main`，再把 image 推到 GitHub Container Registry（GHCR），tag 用 commit SHA。
+restore → build → 測試 → 把 API 跑起來做 smoke test → build 兩個 image → 檢查 container 不是用 root 跑、`/health` 有回應 → 把兩個 image 部署到臨時的 Kubernetes 叢集，在那邊再跑一次 smoke test（見下方）。如果是 `main`，再把 image 推到 GitHub Container Registry（GHCR），tag 用 commit SHA。
 
 **CD**（`cd.yml` + `deploy.yml`），`main` 的 CI 通過後：
 用 OIDC 登入 Azure → `what-if`（先列出會改什麼）→ 部署兩個服務 → 等到新 revision ready、`/health` 正常、跑的是新版本 → smoke test → 確認 Notifier 有收到事件 → 部署 APIM。`dev` 自動部署，`prod` 要有人在 GitHub Environments 按同意才會部署。
@@ -125,6 +126,27 @@ APIM 故意放在最後：它會匯入 API 的 OpenAPI 文件，所以要等新�
 2. `git revert` 有問題的 commit，讓 CD 重新部署。
 
 練習的時候，手動跑 CD 並勾選 `force_health_fail`，會部署一個 `/health` 回 503 的版本，workflow 應該會在檢查新 revision 是否 ready 那一步失敗。
+
+## Kubernetes（kind）
+
+同樣兩個 image 也能跑在 Kubernetes 上。`k8s/base` 是設定檔本體，`k8s/overlays/kind` 把 image 改成本機 build 好的版本，不從 GHCR 拉。
+
+CI 裡的 `Kubernetes (kind)` job 會用 [kind](https://kind.sigs.k8s.io/)（在 Docker 裡跑的 Kubernetes）在 GitHub 的機器上開一個叢集，把兩個 image 載進去、套用設定、等部署完成，再透過 Service 跑 smoke test，並確認跑起來的版本等於這次的 commit SHA。失敗時會印出 Pod、事件和 log。
+
+`incidents` 這個 namespace 用的是 `restricted` 等級，也就是 Kubernetes 內建最嚴格的 Pod 安全規定，不符合的 Pod 會直接被拒絕。所以每個 container 都要：不用 root 跑、禁止提升權限、拿掉所有 Linux capabilities、用預設的 seccomp 設定、根目錄唯讀（只有 `/tmp` 可寫）。資料存在記憶體，所以每個服務只開 1 份。
+
+在本機試（需要 Docker、kind、kubectl）：
+
+```bash
+docker build -t ghcr.io/kjlavender/incident-api:ci --build-arg APP_VERSION=local -f src/Incidents.Api/Dockerfile .
+docker build -t ghcr.io/kjlavender/incident-notifier:ci -f src/Incidents.Notifier/Dockerfile .
+kind create cluster --name incidents
+kind load docker-image ghcr.io/kjlavender/incident-api:ci ghcr.io/kjlavender/incident-notifier:ci --name incidents
+kubectl apply -k k8s/overlays/kind
+kubectl -n incidents rollout status deployment/incident-api
+kubectl -n incidents port-forward svc/incident-api 5080:80 &
+bash scripts/smoke-test.sh http://localhost:5080
+```
 
 ## 部署到 Azure
 
