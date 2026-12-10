@@ -55,7 +55,15 @@ dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
 
-Then open <http://localhost:5080/demo/> for a simple board: report incidents, assign and resolve them, and try to skip a step to see the API refuse it. The right side lists every request the page sent and the status code it got back. The board refreshes every 2 seconds, so changes made elsewhere (curl, or an AI assistant through MCP) show up too, marked as external.
+### Demo board
+
+The quickest way to see it: on Windows, double-click `demo.cmd` in the repo root (or run `bash scripts/demo.sh` on macOS / Linux). It builds the API, starts it on port 5080 and opens <http://localhost:5080/demo/>. Close the window or press Ctrl+C to stop. Data is in memory, so each start is clean.
+
+The board has three parts:
+
+- **Equipment monitor (simulated)**: four machines report a temperature every second. Click "模擬過熱" (simulate overheating) and the temperature climbs; once it passes 90°C the monitor calls `POST /incidents` by itself. Each machine opens at most one incident at a time, and it cools back down after its incident is resolved. There is also a switch to make random machines overheat on their own. In a real fab this part would be the equipment automation or monitoring system, calling the same API.
+- **Incident board**: Open / Assigned / Resolved columns. You can assign and resolve, report by hand, or press "直接結案（會被擋）" to skip a step and watch the API refuse it with 409.
+- **Request log**: every request the page sent and the status code it got back. The page refreshes every 2 seconds, so changes made elsewhere (curl, or an AI assistant through MCP) show up too, marked as external.
 
 Without Event Hub settings, the API just writes events to its log. Example smoke test output:
 
