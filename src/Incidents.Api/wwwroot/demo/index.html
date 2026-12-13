@@ -479,7 +479,9 @@
       const typing = active?.tagName === "INPUT" ? active.closest(".card")?.dataset.id : undefined;
       if (typing && items.some(i => i.id === typing) && box.querySelector(`[data-id="${typing}"]`)) continue;
 
-      box.innerHTML = items.length ? items.map(card).join("") : `<div class="empty">目前沒有</div>`;
+      // 內容沒變就不重畫，不然按鈕每 2 秒被換掉，點擊可能會被吃掉
+      const html = items.length ? items.map(card).join("") : `<div class="empty">目前沒有</div>`;
+      if (box.lastHtml !== html) { box.innerHTML = html; box.lastHtml = html; }
     }
     for (const id of flashIds) {
       const el = document.querySelector(`.card[data-id="${id}"]`);

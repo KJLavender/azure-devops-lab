@@ -70,7 +70,7 @@ jobs:
             -f infra/main.bicep -p infra/main.${{ inputs.environment }}.bicepparam \
             -p apiImage=${{ steps.img.outputs.api }} notifierImage=${{ steps.img.outputs.notifier }} \
                appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }} \
-               ${{ steps.sharedenv.outputs.params }} \
+                ${{ steps.sharedenv.outputs.params }} alertEmail=${{ vars.ALERT_EMAIL }} \
             --result-format ResourceIdOnly | tee whatif.txt
           { echo '### What-if (${{ inputs.environment }})'; echo '```'; cat whatif.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
@@ -83,7 +83,7 @@ jobs:
             -f infra/main.bicep -p infra/main.${{ inputs.environment }}.bicepparam \
             -p apiImage=${{ steps.img.outputs.api }} notifierImage=${{ steps.img.outputs.notifier }} \
                appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }} \
-               ${{ steps.sharedenv.outputs.params }} deployApim=false \
+               ${{ steps.sharedenv.outputs.params }} alertEmail=${{ vars.ALERT_EMAIL }} deployApim=false \
             --query properties.outputs -o json > outputs.json
           echo "api_url=$(jq -r .apiUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
           echo "notifier_url=$(jq -r .notifierUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
@@ -138,7 +138,7 @@ jobs:
             -f infra/main.bicep -p infra/main.${{ inputs.environment }}.bicepparam \
             -p apiImage=${{ steps.img.outputs.api }} notifierImage=${{ steps.img.outputs.notifier }} \
                appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }} \
-               ${{ steps.sharedenv.outputs.params }} \
+               ${{ steps.sharedenv.outputs.params }} alertEmail=${{ vars.ALERT_EMAIL }} \
             --query properties.outputs -o json > outputs.json
           echo "apim_url=$(jq -r .apimGatewayUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
 
