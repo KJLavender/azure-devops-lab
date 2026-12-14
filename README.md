@@ -38,10 +38,11 @@ src/
   Incidents.Mcp/             MCP server, so AI assistants can call the API as tools.
 tests/                       xUnit tests for Domain, API, Notifier, the MCP server, and SQL Server
                              integration tests (Testcontainers).
-infra/                       Bicep files for all Azure resources, plus KQL queries.
+infra/                       Bicep for the app's Azure resources, infra/platform for the platform layer
+                             (resource groups, access, policy, budgets), plus KQL queries.
 k8s/                         Kubernetes manifests (kustomize): base, plus an overlay for kind.
 .github/workflows/           ci.yml, cd.yml, deploy.yml
-scripts/                     Smoke test, rollback, APIM check, OIDC setup.
+scripts/                     Demo, smoke test, rollback, APIM check, Azure platform setup.
 ```
 
 Moving from in-memory storage to SQL Server only added classes in `Infrastructure`. The domain rules did not change; `Incident` only got private setters and a private constructor so EF Core can load it.
@@ -149,7 +150,7 @@ check both images were signed by this repo's CI â†’ log in to Azure with OIDC â†
 
 APIM goes last on purpose: it imports the API's OpenAPI document, so it must only run once the new version is really serving.
 
-**OIDC** means GitHub gives the workflow a short-lived token, and Azure trusts tokens from this repo only. The repo stores three IDs and no password, so there is nothing to rotate or leak.
+**OIDC** means GitHub gives the workflow a short-lived token, and Azure trusts tokens from this repo's `dev` or `prod` Environment only. The repo stores IDs and no password, so there is nothing to rotate or leak.
 
 **Rollback**, two ways:
 1. `scripts/rollback-revision.sh dev`: switch traffic back to the previous Container Apps revision. No rebuild.
@@ -207,15 +208,43 @@ bash scripts/smoke-test.sh http://localhost:5080
 
 ## Deploy to Azure
 
-Azure charges by usage. Set a budget alert first, and delete the resource groups when you finish each session.
+Azure charges by usage. Delete the resource groups when you finish each session.
 
-1. `az login`, then `bash scripts/setup-azure-oidc.sh <owner>/azure-devops-lab`. It prints three IDs.
-2. In the GitHub repo, add secrets `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`. Create Environments `dev` and `prod`, and add required reviewers to `prod`. Then set the repo variable `AZURE_DEPLOY_ENABLED` to `true`. Until then, CD skips itself, so merges don't fail just because Azure isn't connected yet.
+The Azure side has two layers, run by different people:
+
+- **Platform** (`infra/platform`, run once by the subscription Owner with `scripts/setup-azure-platform.sh`): the two resource groups, who may deploy into them, Azure Policy and budgets. In a company this is the platform or cloud team.
+- **App** (`infra/main.bicep`, run by CD): everything the service needs inside its resource group.
+
+What the platform layer sets up:
+
+- **A deploy identity per environment.** dev and prod each get their own GitHub OIDC identity. Each one trusts tokens only from its own GitHub Environment and has rights only on its own resource group, so a broken dev pipeline can't touch prod.
+- **Limited role assignment.** CD has to give the apps' managed identities access to Event Hub, Storage and Application Insights, so the deploy identity holds Role Based Access Control Administrator. An ABAC condition limits it to those few data roles, given to managed identities only. Even a hijacked pipeline couldn't make someone Owner.
+- **Azure Policy (Deny).** A deployment is rejected if: SQL allows passwords; Storage allows account keys; Event Hub or Service Bus allows keys; a container app accepts plain HTTP or has no managed identity; a resource sits outside the allowed regions.
+- **Budget.** The subscription Owners get an email at 80% of the monthly budget, or when the forecast goes over 100%.
+
+In a larger company, dev and prod would be separate subscriptions (the Azure landing zone pattern), so billing, access and networking are split too. One subscription with two resource groups is the small version of that.
+
+Steps:
+
+1. `az login` as Owner, then `bash scripts/setup-azure-platform.sh <owner>/azure-devops-lab`. It registers resource providers and creates the two deploy identities and resource groups. It applies the access rules, policies and budgets, and stores each identity's client ID as the `AZURE_CLIENT_ID` secret of its GitHub Environment. Add required reviewers to the `prod` Environment.
+2. Set the repo variable `AZURE_DEPLOY_ENABLED` to `true`. Until then, CD skips itself, so merges don't fail just because Azure isn't connected yet.
 3. Push to `main`. After the first CI run, set both GHCR packages (`incident-api`, `incident-notifier`) to public so Container Apps can pull them.
 4. Run the CD workflow, or wait for the next push.
-5. Clean up: `az group delete -n rg-incident-dev --yes` (and `rg-incident-prod`).
+5. Clean up: `az group delete -n rg-incident-dev --yes` (and `rg-incident-prod`). Run the platform script again before the next deploy.
 
-Regions: dev goes to `AZURE_LOCATION` (default `eastasia`) and prod to `AZURE_LOCATION_PROD` (default `southeastasia`). A free trial subscription allows only one Container Apps environment in total. With the repo variable `SHARE_CONTAINERAPPS_ENV=true`, prod runs its two apps in dev's environment; everything else (Event Hub, Storage, monitoring, APIM, identities) stays separate. Prod's container console logs then land in dev's Log Analytics workspace, while its traces still go to prod's Application Insights. On a normal subscription, leave the variable unset and each environment gets its own. Optional: Put an email in `alertEmail` in `infra/main.*.bicepparam` to get the "too many failed requests in 5 minutes" alert.
+**What CD deploys, and in what order:**
+
+1. Infrastructure, with the API still on the old version: Azure SQL, one user-assigned managed identity per service plus one for migrations, their role assignments, Event Hub, monitoring, and the migration job.
+2. The migration job: a Container Apps Job running `Incidents.Api migrate`. Its identity is the SQL Entra admin. It updates the tables and makes the API's identity a database user with read and write rights only.
+3. The new API and Notifier, then the checks (new revision ready, right version, smoke test, Notifier got events).
+4. APIM.
+
+**No secrets at all.** SQL accepts Microsoft Entra sign-in only. Each service signs in with its own managed identity, and the connection string has no password. Application Insights has key-based ingestion turned off, so the services send telemetry with their identities too. The Container Apps hold no secrets.
+
+**Azure SQL free offer.** Each database gets 100,000 vCore seconds and 32 GB per month at no cost. If the free amount runs out, the database pauses until next month instead of billing. The API's readiness check touches the database every 5 seconds, which keeps it awake, so the free amount lasts about two to three days of continuous running. A real production database would use a paid tier. SQL uses a public endpoint that only accepts Azure services; production would use a Private Endpoint, which needs the Container Apps environment in a VNet.
+
+
+Regions: dev goes to `eastasia` and prod to `southeastasia` (set `DEV_LOCATION` / `PROD_LOCATION` when running the platform script). A free trial subscription allows only one Container Apps environment in total. With the repo variable `SHARE_CONTAINERAPPS_ENV=true`, prod runs its two apps in dev's environment; everything else (SQL, Event Hub, Storage, monitoring, APIM, identities) stays separate. The platform script gives prod's deploy identity one extra right: a custom role with only "read" and "join" on dev's environment. Prod's container console logs then land in dev's Log Analytics workspace, while its traces still go to prod's Application Insights. On a normal subscription, leave the variable unset and each environment gets its own. Optional: Put an email in `alertEmail` in `infra/main.*.bicepparam` to get the "too many failed requests in 5 minutes" alert.
 
 ## Status
 
@@ -252,7 +281,6 @@ Everything passed locally and in CI, but the first runs on Azure still failed in
 
 ## Known limits
 
-- The Azure deployment (Bicep and CD) doesn't create the SQL database yet. Until it does, the API on Azure would refuse to start, which is why `AZURE_DEPLOY_ENABLED` is off.
 - The Notifier doesn't skip duplicate `EventId`s yet, and it keeps its notifications in memory.
 - The Notifier has public ingress only so `/notifications` can be shown in a demo.
 - The APIM `rate-limit` policy and tier features change over time. Check the Azure docs before relying on them.

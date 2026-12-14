@@ -80,6 +80,35 @@ public static class DependencyInjection
     }
 
     /// <summary>
+    /// 把一個 Managed Identity 建成資料庫使用者，只給讀寫資料的權限（不能改表結構）。
+    /// 用 client ID 換算出 SID 建立，不需要 SQL Server 去查 Entra 目錄。可以重複執行。
+    /// </summary>
+    private const string GrantReadWriteSql = """
+        DECLARE @name sysname = {0};
+        DECLARE @sid varchar(34) = CONVERT(varchar(34), CONVERT(varbinary(16), CAST({1} AS uniqueidentifier)), 1);
+        DECLARE @sql nvarchar(max);
+        IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = @name)
+        BEGIN
+            SET @sql = N'CREATE USER ' + QUOTENAME(@name) + N' WITH SID = ' + @sid + N', TYPE = E';
+            EXEC sp_executesql @sql;
+        END
+        SET @sql = N'ALTER ROLE db_datareader ADD MEMBER ' + QUOTENAME(@name);
+        EXEC sp_executesql @sql;
+        SET @sql = N'ALTER ROLE db_datawriter ADD MEMBER ' + QUOTENAME(@name);
+        EXEC sp_executesql @sql;
+        """;
+
+    private static async Task GrantReadWriteAsync(IncidentDbContext db, DatabaseIdentity identity, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(identity.Name) || !Guid.TryParse(identity.ClientId, out var clientId))
+            throw new InvalidOperationException($"Database:GrantReadWrite 的設定不正確：name={identity.Name}, clientId={identity.ClientId}");
+
+        // SQL 字串是固定的，名稱和 client ID 都用參數傳進去；
+        // 在 T-SQL 裡用 QUOTENAME 包好名稱，再把 client ID 轉成 SID（跟 Entra 裡的 ID 對得上）
+        await db.Database.ExecuteSqlRawAsync(GrantReadWriteSql, [identity.Name, clientId], ct);
+    }
+
+    /// <summary>
     /// 把資料庫的表結構更新到最新版（套用還沒跑過的 migrations）。
     /// 由 `dotnet Incidents.Api.dll migrate` 呼叫：部署時先跑這一步，再換新版本的程式，
     /// 不在 API 啟動時自動跑（好幾個 replica 同時啟動會搶著改表）。
@@ -100,6 +129,13 @@ public static class DependencyInjection
             logger.LogInformation("migrate: {Count} pending migration(s): {Names}", pending.Count, string.Join(", ", pending));
             await db.Database.MigrateAsync(ct);
             logger.LogInformation("migrate: database is up to date");
+
+            var config = scope.ServiceProvider.GetRequiredService<IConfiguration>();
+            foreach (var identity in config.GetSection("Database:GrantReadWrite").Get<List<DatabaseIdentity>>() ?? [])
+            {
+                await GrantReadWriteAsync(db, identity, ct);
+                logger.LogInformation("migrate: {Name} can read and write data", identity.Name);
+            }
             return 0;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -109,4 +145,11 @@ public static class DependencyInjection
             return 1;
         }
     }
+}
+
+/// <summary>migrate 時要建成資料庫使用者的 Managed Identity。</summary>
+public sealed class DatabaseIdentity
+{
+    public string Name { get; set; } = "";
+    public string ClientId { get; set; } = "";
 }

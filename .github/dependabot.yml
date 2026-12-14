@@ -6,6 +6,12 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    ignore:
+      # 這個專案固定用 .NET 10（LTS），Microsoft 的套件不自動升到下一個大版本（11 是短期支援版）
+      - dependency-name: "Microsoft.*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "System.*"
+        update-types: ["version-update:semver-major"]
     groups:
       # 同一週的小改版合成一個 PR，避免一次冒出十幾個
       nuget-minor-and-patch:
@@ -25,6 +31,9 @@ updates:
       - "/src/Incidents.Notifier"
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: "dotnet/*"
+        update-types: ["version-update:semver-major"]
     groups:
       dotnet-images:
         patterns: ["*"]

@@ -1,10 +1,11 @@
-// Container Apps 環境 + Incident API + Notifier
-// 兩個服務都用 System-assigned Managed Identity，靠 Azure RBAC 拿權限，不放任何金鑰。
+// Incident API + Notifier。
+// 兩個服務都用自己的 user-assigned Managed Identity 存取 SQL、Event Hub、Storage、Application Insights，
+// 設定裡沒有任何密碼或金鑰（連 secret 都不需要）。
 param location string
 param namePrefix string
 param tags object
 param environmentName string
-param logAnalyticsWorkspaceName string
+param environmentId string
 param appInsightsName string
 param apiImage string
 param notifierImage string
@@ -14,59 +15,42 @@ param eventHubNamespaceName string
 param eventHubName string
 param checkpointStorageAccountName string
 param checkpointContainerName string
-
-@description('不是空的就不建新的 Container Apps 環境，改用這個現有的（免費試用整個訂用帳戶只能有 1 個環境）')
-param existingEnvironmentId string = ''
-
-@description('用現有環境時，app 要跟環境放同一個區域，例如 eastasia')
-param existingEnvironmentLocation string = ''
-
-// 內建角色的 ID（Azure 全域固定）
-var roleEventHubsDataSender = '2b629674-e913-4c01-ae53-ef4638d8f975'
-var roleEventHubsDataReceiver = 'a638d3c7-ab3a-418d-83e6-5f17a39d4fde'
-var roleStorageBlobDataContributor = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+param apiIdentity object
+param notifierIdentity object
+param sqlServerFqdn string
+param databaseName string
 
 // 公開的測試 image 聽 80 port、沒有 /health；我們自己的 image 聽 8080、有 /health
 var apiIsPlaceholder = startsWith(apiImage, 'mcr.microsoft.com/k8se/quickstart')
 var notifierIsPlaceholder = startsWith(notifierImage, 'mcr.microsoft.com/k8se/quickstart')
 
-resource workspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' existing = {
-  name: logAnalyticsWorkspaceName
-}
-
 resource appInsights 'Microsoft.Insights/components@2020-02-02' existing = {
   name: appInsightsName
-}
-
-resource ehNamespace 'Microsoft.EventHub/namespaces@2024-01-01' existing = {
-  name: eventHubNamespaceName
 }
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
   name: checkpointStorageAccountName
 }
 
-var useExistingEnvironment = !empty(existingEnvironmentId)
-var appLocation = useExistingEnvironment ? existingEnvironmentLocation : location
-
-resource env 'Microsoft.App/managedEnvironments@2024-03-01' = if (!useExistingEnvironment) {
-  name: '${namePrefix}-env'
-  location: location
-  tags: tags
-  properties: {
-    appLogsConfiguration: {
-      destination: 'log-analytics'
-      logAnalyticsConfiguration: {
-        customerId: workspace.properties.customerId
-        sharedKey: workspace.listKeys().primarySharedKey
-      }
-    }
+// liveness 只看程式本身；readiness 多看資料庫（連不到時先不分流量，但不重啟）
+var apiProbes = [
+  {
+    type: 'Liveness'
+    httpGet: { path: '/health', port: 8080 }
+    initialDelaySeconds: 5
+    periodSeconds: 10
   }
-}
+  {
+    type: 'Readiness'
+    httpGet: { path: '/health/ready', port: 8080 }
+    initialDelaySeconds: 3
+    periodSeconds: 5
+    // serverless 資料庫從暫停中醒來要大約一分鐘
+    failureThreshold: 10
+  }
+]
 
-var environmentId = useExistingEnvironment ? existingEnvironmentId : env.id
-
-var healthProbes = [
+var notifierProbes = [
   {
     type: 'Liveness'
     httpGet: { path: '/health', port: 8080 }
@@ -81,11 +65,22 @@ var healthProbes = [
   }
 ]
 
+// 兩個服務共用的設定。App Insights 的連線字串只是「資料要送去哪」，關掉金鑰上傳後不算密碼
+var telemetryEnv = [
+  { name: 'APP_VERSION', value: appVersion }
+  { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
+  // 版本號也送進 Application Insights，查詢時可以分開看每個版本的錯誤率
+  { name: 'OTEL_RESOURCE_ATTRIBUTES', value: 'service.version=${appVersion},deployment.environment=${environmentName}' }
+]
+
 resource api 'Microsoft.App/containerApps@2024-03-01' = {
   name: '${namePrefix}-api'
-  location: appLocation
+  location: location
   tags: tags
-  identity: { type: 'SystemAssigned' }
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${apiIdentity.id}': {} }
+  }
   properties: {
     managedEnvironmentId: environmentId
     configuration: {
@@ -95,6 +90,7 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
         external: true
         targetPort: apiIsPlaceholder ? 80 : 8080
         transport: 'auto'
+        allowInsecure: false
         traffic: [
           {
             latestRevision: true
@@ -102,12 +98,6 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
           }
         ]
       }
-      secrets: [
-        {
-          name: 'appinsights-connection-string'
-          value: appInsights.properties.ConnectionString
-        }
-      ]
     }
     template: {
       containers: [
@@ -115,15 +105,19 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
           name: 'api'
           image: apiImage
           resources: { cpu: json('0.25'), memory: '0.5Gi' }
-          env: [
-            { name: 'APP_VERSION', value: appVersion }
+          env: concat(telemetryEnv, [
             { name: 'OTEL_SERVICE_NAME', value: 'incident-api' }
-            { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', secretRef: 'appinsights-connection-string' }
-            { name: 'EventHub__FullyQualifiedNamespace', value: '${ehNamespace.name}.servicebus.windows.net' }
+            // DefaultAzureCredential 用這個決定要用哪一個 user-assigned identity
+            { name: 'AZURE_CLIENT_ID', value: apiIdentity.clientId }
+            {
+              name: 'ConnectionStrings__Incidents'
+              value: 'Server=tcp:${sqlServerFqdn},1433;Database=${databaseName};Authentication=Active Directory Managed Identity;User Id=${apiIdentity.clientId};Encrypt=True;Connect Timeout=60'
+            }
+            { name: 'EventHub__FullyQualifiedNamespace', value: '${eventHubNamespaceName}.servicebus.windows.net' }
             { name: 'EventHub__Name', value: eventHubName }
             { name: 'Health__ForceFail', value: string(forceHealthFail) }
-          ]
-          probes: apiIsPlaceholder ? [] : healthProbes
+          ])
+          probes: apiIsPlaceholder ? [] : apiProbes
         }
       ]
       scale: {
@@ -137,9 +131,12 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
 
 resource notifier 'Microsoft.App/containerApps@2024-03-01' = {
   name: '${namePrefix}-notifier'
-  location: appLocation
+  location: location
   tags: tags
-  identity: { type: 'SystemAssigned' }
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${notifierIdentity.id}': {} }
+  }
   properties: {
     managedEnvironmentId: environmentId
     configuration: {
@@ -149,13 +146,8 @@ resource notifier 'Microsoft.App/containerApps@2024-03-01' = {
         external: true
         targetPort: notifierIsPlaceholder ? 80 : 8080
         transport: 'auto'
+        allowInsecure: false
       }
-      secrets: [
-        {
-          name: 'appinsights-connection-string'
-          value: appInsights.properties.ConnectionString
-        }
-      ]
     }
     template: {
       containers: [
@@ -163,15 +155,14 @@ resource notifier 'Microsoft.App/containerApps@2024-03-01' = {
           name: 'notifier'
           image: notifierImage
           resources: { cpu: json('0.25'), memory: '0.5Gi' }
-          env: [
-            { name: 'APP_VERSION', value: appVersion }
+          env: concat(telemetryEnv, [
             { name: 'OTEL_SERVICE_NAME', value: 'incident-notifier' }
-            { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', secretRef: 'appinsights-connection-string' }
-            { name: 'EventHub__FullyQualifiedNamespace', value: '${ehNamespace.name}.servicebus.windows.net' }
+            { name: 'AZURE_CLIENT_ID', value: notifierIdentity.clientId }
+            { name: 'EventHub__FullyQualifiedNamespace', value: '${eventHubNamespaceName}.servicebus.windows.net' }
             { name: 'EventHub__Name', value: eventHubName }
             { name: 'EventHub__CheckpointContainerUri', value: '${storage.properties.primaryEndpoints.blob}${checkpointContainerName}' }
-          ]
-          probes: notifierIsPlaceholder ? [] : healthProbes
+          ])
+          probes: notifierIsPlaceholder ? [] : notifierProbes
         }
       ]
       scale: {
@@ -180,39 +171,6 @@ resource notifier 'Microsoft.App/containerApps@2024-03-01' = {
         maxReplicas: 1
       }
     }
-  }
-}
-
-// API 只能「送」事件
-resource apiSendsEvents 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(ehNamespace.id, api.id, roleEventHubsDataSender)
-  scope: ehNamespace
-  properties: {
-    principalId: api.identity.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roleEventHubsDataSender)
-  }
-}
-
-// Notifier 只能「收」事件
-resource notifierReceivesEvents 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(ehNamespace.id, notifier.id, roleEventHubsDataReceiver)
-  scope: ehNamespace
-  properties: {
-    principalId: notifier.identity.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roleEventHubsDataReceiver)
-  }
-}
-
-// Notifier 要把讀取進度寫進 Blob
-resource notifierWritesCheckpoints 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(storage.id, notifier.id, roleStorageBlobDataContributor)
-  scope: storage
-  properties: {
-    principalId: notifier.identity.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roleStorageBlobDataContributor)
   }
 }
 
