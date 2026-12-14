@@ -153,17 +153,26 @@ outbox 有可能把同一個事件送兩次：送出去之後、標記已送之�
 restore → build → 測試 → 把 API 跑起來做 smoke test → build 兩個 image → 檢查 container 不是用 root 跑、`/health` 有回應 → 掃 image 有沒有已知漏洞 → 把兩個 image 部署到臨時的 Kubernetes 叢集，在那邊再跑一次 smoke test（見下方）。如果是 `main`，再把 image 推到 GitHub Container Registry（GHCR），tag 用 commit SHA。
 
 **CD**（`cd.yml` + `deploy.yml`），`main` 的 CI 通過後：
-確認兩個 image 都是這個 repo 的 CI 簽過章的 → 用 OIDC 登入 Azure → `what-if`（先列出會改什麼）→ 部署兩個服務 → 等到新 revision ready、`/health` 正常、跑的是新版本 → smoke test → 確認 Notifier 有收到事件 → 部署 APIM。`dev` 自動部署，`prod` 要有人在 GitHub Environments 按同意才會部署。
+確認兩個 image 都是這個 repo 的 CI 簽過章的 → 用 OIDC 登入 Azure → `what-if`（先列出會改什麼）→ 基礎設施 → 更新資料表 → 新版本先以 canary 上線 → 檢查 → 切到 100% 並部署 APIM。`dev` 自動部署，`prod` 要有人在 GitHub Environments 按同意才會部署。完整順序見「部署到 Azure」。
 
 APIM 故意放在最後：它會匯入 API 的 OpenAPI 文件，所以要等新版本真的在服務了才能跑。
 
 **OIDC** 的意思是：GitHub 每次給 workflow 一張短期 token，Azure 只信任這個 repo 的 `dev` 或 `prod` Environment 發出的 token。repo 裡只存 ID、沒有密碼，所以沒有東西要定期換，也沒有東西會外洩。
 
-**退版**有兩種做法：
-1. `scripts/rollback-revision.sh dev`：把流量切回 Container Apps 的上一個 revision（版本），不用重新 build。
-2. `git revert` 有問題的 commit，讓 CD 重新部署。
+**Canary 上線**：新版本的 API 不會一次拿到全部流量。CD 會先記下目前在服務的 revision，再部署新版、只分 10% 的流量給它，然後用新 revision 自己的網址檢查：
+- 是否 ready
+- 版本對不對
+- `/health/ready` 是否正常
+- smoke test 是否通過
 
-練習的時候，手動跑 CD 並勾選 `force_health_fail`，會部署一個 `/health` 回 503 的版本，workflow 應該會在檢查新 revision 是否 ready 那一步失敗。
+接著讓一些流量經過主網址，從 Application Insights 看新 revision 的 5xx 比例，超過 5% 就判定失敗。全部通過後，CD 再部署一次、關掉 canary，新版才拿到 100%。
+
+**退版**有三種做法：
+1. 自動：canary 上線之後任何一步失敗，CD 會把流量全部切回原本的 revision，並停用新的 revision。
+2. `scripts/rollback-revision.sh dev`：手動把流量切回 Container Apps 的上一個 revision（版本），不用重新 build。
+3. `git revert` 有問題的 commit，讓 CD 重新部署。
+
+練習的時候，手動跑 CD 並勾選 `force_health_fail`，會部署一個 `/health` 回 503 的版本，workflow 應該會在檢查新 revision 是否 ready 那一步失敗，並把流量切回舊版。
 
 ## 資安檢查
 
@@ -258,12 +267,23 @@ Azure 這邊分成兩層，由不同的人負責：
    - 這些身分的權限、Service Bus、監控
    - 兩個 migration Job
 2. 執行兩個 migration Job：用各服務自己的 image 跑 `migrate` 的 Container Apps Job。它們的身分是 SQL 的 Entra 管理員，各自更新自己服務的資料表，並把那個服務的身分建成資料庫使用者，只給讀寫權限。
-3. 部署新版本的 API 和 Notifier，然後檢查：
+3. 部署新版本：API 先以 canary 上線、只拿 10% 流量；Notifier 直接換新版。然後檢查：
    - 新 revision 已經 ready
    - 跑的是新版本
    - smoke test 通過
+   - canary 的錯誤率正常
    - Notifier 有收到事件
-4. 部署 APIM。
+4. API 切到 100%，部署 APIM。
+
+**告警以 SLO 為準**：SLO（服務水準目標）是服務承諾達到的目標，例如「這個月 99.5% 的請求要成功」。允許失敗的那 0.5% 叫錯誤預算。告警看的是錯誤預算燒得多快（burn rate），不是錯誤超過幾次：
+
+- 快速燒：最近 1 小時的錯誤率超過預算的 14.4 倍。照這個速度，整個月的預算兩天多就用完，要馬上處理。
+- 慢慢燒：最近 6 小時超過預算的 6 倍，上班時間看就好。
+- p95 回應時間連續 15 分鐘超過 500 ms。
+- Service Bus 有訊息進了 dead-letter 佇列。
+- outbox 一直送不出去，事件卡在資料庫裡。
+
+只算真的 API 請求，健康檢查不算。4xx（例如狀態順序不對的 409）是呼叫端送錯，也不算。dev 的目標是 99.5%，prod 是 99.9%。告警會送到 `alertEmail` 和／或 `alertWebhookUrl`（Teams 頻道或值班系統）；兩個都沒設時，告警還是會出現在 Azure Monitor。
 
 **完全沒有密碼或金鑰**：SQL 只接受 Microsoft Entra 登入，每個服務用自己的 Managed Identity 登入，連線字串裡沒有密碼。Application Insights 關掉了用金鑰上傳，服務也是用自己的身分送監控資料。Container App 裡沒有任何 secret。
 
@@ -292,7 +312,7 @@ Azure 這邊分成兩層，由不同的人負責：
 | 退版方法 2：`git revert` | 從開始 revert 到 dev 跑修好的版本共 9 分 46 秒：revert PR 的 CI 約 1.5 分、等 `main` 的 CI 約 1.5 分、CD 約 6.5 分 |
 | 有問題的基礎設施設定 | 健康檢查路徑寫錯：CI 會過（測試沒涵蓋 Bicep），但 CD 停在 dev，因為新 revision 一直沒 ready。prod 沒被動到，使用者一直拿到上一個好版本 |
 | 監控 | `errors-per-hour.kql`、`trace-one-incident.kql` 都查得到資料。一條 trace 串起 API 請求 → 送進 Event Hub → Notifier 處理 → 寫 checkpoint（加 outbox 和換 Service Bus 之前） |
-| 錯誤告警信 | 還沒設定（`alertEmail` 是空的） |
+| 告警 | SLO burn rate、延遲、dead-letter、outbox 的告警都建好了；還沒設定信箱或 webhook，所以只會出現在 Azure Monitor |
 
 ## 第一次真的部署學到的事
 
