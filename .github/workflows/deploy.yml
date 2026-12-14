@@ -126,7 +126,8 @@ jobs:
             execution=$(az containerapp job start -g "$RG" -n "$job" --query name -o tsv)
             echo "$job: started $execution"
             for i in $(seq 1 60); do
-              status=$(az containerapp job execution show -g "$RG" -n "$job" --job-execution-name "$execution" --query properties.status -o tsv)
+              # 查狀態的 API 偶爾會回 500：當成「還不知道」，下一輪再查，不要讓整個部署失敗
+              status=$(az containerapp job execution show -g "$RG" -n "$job" --job-execution-name "$execution"                 --query properties.status -o tsv 2>/dev/null || true)
               case "$status" in
                 Succeeded) echo "$job: succeeded (after $i check(s))"; return 0 ;;
                 Failed|Stopped|Degraded)
