@@ -2,7 +2,7 @@
 #   docker build -f src/Incidents.Api/Dockerfile -t incident-api .
 
 # 第一階段：用 SDK image 編譯（裡面有編譯器，很大，不會進到最後的 image）
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 WORKDIR /repo
 COPY Directory.Build.props ./
 COPY src/ src/
