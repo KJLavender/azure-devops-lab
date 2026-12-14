@@ -1,9 +1,12 @@
 # 給 kind（跑在 Docker 裡的本機 Kubernetes）用：image 是 CI 自己 build 再 kind load 進去的，
-# 不從 registry 拉
+# 不從 registry 拉。另外多開一個 SQL Server（正式環境用 Azure SQL）。
+# 執行前要先建好兩個 Secret：incident-sql（sa-password）和 incident-db（connection-string），見 ci.yml
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+namespace: incidents
 resources:
   - ../../base
+  - sqlserver.yaml
 images:
   - name: ghcr.io/kjlavender/incident-api
     newTag: ci
@@ -12,6 +15,13 @@ images:
 patches:
   - target:
       kind: Deployment
+      name: incident-(api|notifier)
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
+  - target:
+      kind: Job
     patch: |-
       - op: add
         path: /spec/template/spec/containers/0/imagePullPolicy

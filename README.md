@@ -31,37 +31,40 @@ The code is split into layers (DDD style). The business rules know nothing about
 src/
   Incidents.Domain/          Incident entity and the status rules. No outside packages.
   Incidents.Application/     Use cases: report, assign, resolve.
-  Incidents.Infrastructure/  Storage (in-memory for now) and the Event Hub publisher.
+  Incidents.Infrastructure/  SQL Server storage (EF Core), the outbox, and the Event Hub publisher.
   Incidents.Contracts/       The event message format shared by both services.
   Incidents.Api/             HTTP endpoints, /health, OpenAPI document.
   Incidents.Notifier/        Reads Event Hub and records notifications.
   Incidents.Mcp/             MCP server, so AI assistants can call the API as tools.
-tests/                       xUnit tests for Domain, API, Notifier and the MCP server.
+tests/                       xUnit tests for Domain, API, Notifier, the MCP server, and SQL Server
+                             integration tests (Testcontainers).
 infra/                       Bicep files for all Azure resources, plus KQL queries.
 k8s/                         Kubernetes manifests (kustomize): base, plus an overlay for kind.
 .github/workflows/           ci.yml, cd.yml, deploy.yml
 scripts/                     Smoke test, rollback, APIM check, OIDC setup.
 ```
 
-Swapping the in-memory storage for a real database only means writing a new class in `Infrastructure`. Domain and Application do not change.
+Moving from in-memory storage to SQL Server only added classes in `Infrastructure`. The domain rules did not change; `Incident` only got private setters and a private constructor so EF Core can load it.
 
 ## Run it locally
 
-Needs the .NET 10 SDK.
+Needs the .NET 10 SDK, and Docker for the SQL Server parts.
 
 ```bash
-dotnet test                                   # 45 tests
+dotnet test                                   # 57 tests; 7 of them start SQL Server in Docker
 dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
 
+`dotnet run` uses the Development environment. With no connection string it keeps data in memory, which is fine for a quick try. In any other environment the API refuses to start without a database, so a missing setting can't quietly lose data.
+
 ### Demo board
 
-The quickest way to see it: on Windows, double-click `demo.cmd` in the repo root (or run `bash scripts/demo.sh` on macOS / Linux). It builds the API, starts it on port 5080 and opens <http://localhost:5080/demo/>. Close the window or press Ctrl+C to stop. Data is in memory, so each start is clean.
+The quickest way to see it: on Windows, double-click `demo.cmd` in the repo root (or run `bash scripts/demo.sh` on macOS / Linux). It starts a SQL Server container (`incidents-sql`, using Docker Desktop or Docker inside WSL), builds the API, updates the tables, starts the API on port 5080 and opens <http://localhost:5080/demo/>. Close the window or press Ctrl+C to stop. The data stays in the container, so it is still there next time. To start over, run `demo.cmd -Reset`. To free the memory SQL Server uses, run `docker stop incidents-sql`.
 
 The board has three parts:
 
-- **Equipment monitor (simulated)**: four machines report a temperature every second. Click "模擬過熱" (simulate overheating) and the temperature climbs; once it passes 90°C the monitor calls `POST /incidents` by itself. Each machine opens at most one incident at a time, and it cools back down after its incident is resolved. There is also a switch to make random machines overheat on their own. In a real fab this part would be the equipment automation or monitoring system, calling the same API.
+- **Equipment monitor (simulated)**: four machines report a temperature every second. Click "模擬過熱" (simulate overheating) and the temperature climbs; once it passes 90°C the monitor calls `POST /incidents` by itself, with an `Idempotency-Key` so a retry can't open a second incident. Each machine opens at most one incident at a time, and it cools back down after its incident is resolved. There is also a switch to make random machines overheat on their own. In a real fab this part would be the equipment automation or monitoring system, calling the same API.
 - **Incident board**: Open / Assigned / Resolved columns. You can assign and resolve, report by hand, or press "直接結案（會被擋）" to skip a step and watch the API refuse it with 409.
 - **Request log**: every request the page sent and the status code it got back. The page refreshes every 2 seconds, so changes made elsewhere (curl, or an AI assistant through MCP) show up too, marked as external.
 
@@ -111,15 +114,30 @@ Tip: keep <http://localhost:5080/demo/> open next to the chat. Each change the a
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/incidents` | `{"title": "...", "description": "..."}` → 201 |
+| POST | `/incidents` | `{"title": "...", "description": "..."}` → 201. Optional `Idempotency-Key` header, see below |
 | GET | `/incidents`, `/incidents/{id}` | |
 | POST | `/incidents/{id}/assign` | `{"assignee": "..."}`. Only from `Open`, otherwise 409 |
 | POST | `/incidents/{id}/resolve` | `{"resolution": "..."}`. Only from `Assigned`, otherwise 409 |
-| GET | `/health` | 200 when healthy, 503 when not |
-| GET | `/` | Service name and running version (commit SHA) |
+| GET | `/health` | Liveness: 200 while the process works, 503 when not |
+| GET | `/health/ready` | Readiness: also checks the database |
+| GET | `/` | Service name, running version (commit SHA) and storage (`SqlServer` or `InMemory`) |
 | GET | `/openapi/v1.json` | Used by APIM to import the API |
 
-Errors: bad input or broken JSON → 400, unknown id → 404, wrong status order → 409.
+Errors: bad input or broken JSON → 400, unknown id → 404, wrong status order or someone else changed the incident first → 409, an `Idempotency-Key` reused with different content → 422.
+
+## Data and events
+
+**Storage.** The API stores incidents in SQL Server through EF Core. Each service owns its own database; the Notifier never reads the API's tables. Table changes are EF Core migrations in `src/Incidents.Infrastructure/Persistence/Migrations`. A test fails if someone changes the model without adding a migration.
+
+**Updating the tables.** `dotnet Incidents.Api.dll migrate` applies pending migrations and exits. Deploys run it first, then roll out the new version: a Kubernetes Job here, a Container Apps Job on Azure. The API doesn't migrate on startup, because several replicas starting at once would all try to change the tables. Since old and new versions run side by side for a while (and a rollback brings the old one back), a migration must not break the old code. Add a column first; drop the old one in a later release, once rollback is no longer needed.
+
+**Two people changing the same incident.** Each row has a `rowversion` column that SQL Server changes on every update. If Alice and Bob both open the same incident and both press "assign", the second save finds a different version and gets 409 instead of silently overwriting the first one.
+
+**Events never get lost: the outbox.** Saving an incident and sending its event used to be two separate steps. If Event Hub was down in between, the incident changed but the event was gone. Now the event is written to an `OutboxMessages` table in the same transaction as the incident, so both are saved or neither is. A background service in the API reads the table and sends the events to Event Hub in order, then marks them sent. If sending fails, the rows stay and are retried with a growing delay. With several API replicas, a SQL Server lock (`sp_getapplock`) lets only one of them send at a time, so the order holds. If that replica dies, the lock is released and another one takes over.
+
+The outbox can send an event twice: it might crash after sending and before marking the row as sent. So every event carries an `EventId`, and the receiver must skip IDs it has already handled. Event Hub itself also delivers at least once.
+
+**Retries that don't duplicate.** A client that isn't sure its `POST /incidents` went through (a timeout, a dropped connection) can send it again with the same `Idempotency-Key` header. The API returns the incident created the first time, adds `Idempotent-Replayed: true`, and doesn't create a new one. Keys are kept for 24 hours. Using the same key for different content returns 422.
 
 ## Pipeline
 
@@ -165,9 +183,9 @@ All actions in the workflows are pinned to a full commit SHA instead of a tag li
 
 The same two images also run on Kubernetes. `k8s/base` holds the manifests, and `k8s/overlays/kind` points them at images built locally instead of pulling from GHCR.
 
-In CI, the `Kubernetes (kind)` job starts a cluster inside the GitHub runner with [kind](https://kind.sigs.k8s.io/) (Kubernetes in Docker), loads both images, applies the manifests, waits for the rollout, then runs the smoke test through the Service and checks the running version equals the commit SHA. If anything fails it prints pods, events and logs.
+In CI, the `Kubernetes (kind)` job starts a cluster inside the GitHub runner with [kind](https://kind.sigs.k8s.io/) (Kubernetes in Docker) and loads both images. It creates the database password and connection string as Secrets, then applies the manifests. The kind overlay adds a SQL Server pod; in production you would use a managed database. The job waits for the migration Job to finish and for the rollout, then runs the smoke test through the Service and checks the running version equals the commit SHA. If anything fails it prints pods, events and logs.
 
-The `incidents` namespace uses the `restricted` Pod Security level, the strictest built-in one. Kubernetes refuses any pod that does not meet it, so each container must: run as non-root, block privilege escalation, drop all Linux capabilities, use the default seccomp profile, and keep its root filesystem read-only (only `/tmp` is writable). Each service runs 1 replica because data is in memory.
+The `incidents` namespace uses the `restricted` Pod Security level, the strictest built-in one. Kubernetes refuses any pod that does not meet it, so each container must: run as non-root, block privilege escalation, drop all Linux capabilities, use the default seccomp profile, and keep its root filesystem read-only (only `/tmp` is writable). SQL Server is the one exception to the read-only rule, since it writes its data files. The API runs 2 replicas. The Notifier runs 1, because it still keeps its list of notifications in memory.
 
 Try it locally (needs Docker, kind and kubectl):
 
@@ -176,7 +194,12 @@ docker build -t ghcr.io/kjlavender/incident-api:ci --build-arg APP_VERSION=local
 docker build -t ghcr.io/kjlavender/incident-notifier:ci -f src/Incidents.Notifier/Dockerfile .
 kind create cluster --name incidents
 kind load docker-image ghcr.io/kjlavender/incident-api:ci ghcr.io/kjlavender/incident-notifier:ci --name incidents
+pw="Aa1-$(openssl rand -hex 12)"
+kubectl create namespace incidents
+kubectl -n incidents create secret generic incident-sql --from-literal=sa-password="$pw"
+kubectl -n incidents create secret generic incident-db --from-literal=connection-string="Server=incident-sql;Database=incidents;User Id=sa;Password=$pw;TrustServerCertificate=True"
 kubectl apply -k k8s/overlays/kind
+kubectl -n incidents wait --for=condition=complete job/incident-db-migrate --timeout=300s
 kubectl -n incidents rollout status deployment/incident-api
 kubectl -n incidents port-forward svc/incident-api 5080:80 &
 bash scripts/smoke-test.sh http://localhost:5080
@@ -229,7 +252,7 @@ Everything passed locally and in CI, but the first runs on Azure still failed in
 
 ## Known limits
 
-- Data lives in memory. A restart clears it, and it only works with one API replica.
-- The event is sent after saving. If Event Hub is down at that moment, the change is saved but the event is lost. The usual fix is an "outbox" table. Not done here.
+- The Azure deployment (Bicep and CD) doesn't create the SQL database yet. Until it does, the API on Azure would refuse to start, which is why `AZURE_DEPLOY_ENABLED` is off.
+- The Notifier doesn't skip duplicate `EventId`s yet, and it keeps its notifications in memory.
 - The Notifier has public ingress only so `/notifications` can be shown in a demo.
 - The APIM `rate-limit` policy and tier features change over time. Check the Azure docs before relying on them.

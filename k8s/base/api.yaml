@@ -5,8 +5,8 @@ metadata:
   labels:
     app: incident-api
 spec:
-  # 資料存在記憶體，開兩份會各自有一份資料，所以先固定 1 份
-  replicas: 1
+  # 資料存在資料庫，可以開好幾份。兩份同時跑時，outbox 一次只會有一份在送事件（SQL Server 的 applock）
+  replicas: 2
   selector:
     matchLabels:
       app: incident-api
@@ -26,6 +26,11 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+          env:
+            # 連線字串放在 Secret，不寫在 manifest 裡。Secret 由部署的人（或 CI）建立
+            - name: ConnectionStrings__Incidents
+              valueFrom:
+                secretKeyRef: { name: incident-db, key: connection-string }
           resources:
             requests:
               cpu: 250m
@@ -43,8 +48,9 @@ spec:
             httpGet: { path: /health, port: http }
             periodSeconds: 2
             failureThreshold: 30
+          # readiness 多檢查資料庫：連不到時先不分流量過來，但不重啟（liveness 只看程式本身）
           readinessProbe:
-            httpGet: { path: /health, port: http }
+            httpGet: { path: /health/ready, port: http }
             periodSeconds: 5
           livenessProbe:
             httpGet: { path: /health, port: http }

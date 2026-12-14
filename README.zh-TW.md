@@ -31,37 +31,40 @@ Client → APIM → Incident API（Container Apps）→ Event Hub → Notifier�
 src/
   Incidents.Domain/          Incident 實體和狀態規則，不依賴任何外部套件
   Incidents.Application/     使用案例：回報、指派、結案
-  Incidents.Infrastructure/  儲存（目前用記憶體）和發 Event Hub 事件
+  Incidents.Infrastructure/  SQL Server 儲存（EF Core）、outbox，和發 Event Hub 事件
   Incidents.Contracts/       兩個服務共用的事件格式
   Incidents.Api/             HTTP 端點、/health、OpenAPI 文件
   Incidents.Notifier/        讀 Event Hub、記錄通知
   Incidents.Mcp/             MCP server，讓 AI 助手能把 API 當工具用
-tests/                       Domain、API、Notifier、MCP server 的 xUnit 測試
+tests/                       Domain、API、Notifier、MCP server 的 xUnit 測試，
+                             以及 SQL Server 的整合測試（Testcontainers）
 infra/                       所有 Azure 資源的 Bicep，以及 KQL 查詢
 k8s/                         Kubernetes 設定檔（kustomize）：base 和給 kind 用的 overlay
 .github/workflows/           ci.yml、cd.yml、deploy.yml
 scripts/                     smoke test、退版、APIM 檢查、OIDC 設定
 ```
 
-要把記憶體儲存換成真的資料庫，只要在 `Infrastructure` 多寫一個類別，Domain 和 Application 都不用動。
+從記憶體換成 SQL Server，只在 `Infrastructure` 加了類別。商業規則沒有改；`Incident` 只是把 setter 改成 private，並多一個 private 建構子，讓 EF Core 能從資料庫讀回來。
 
 ## 在本機跑
 
-需要 .NET 10 SDK。
+需要 .NET 10 SDK；SQL Server 的部分需要 Docker。
 
 ```bash
-dotnet test                                   # 45 個測試
+dotnet test                                   # 57 個測試，其中 7 個會用 Docker 開 SQL Server
 dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
 
+`dotnet run` 用的是 Development 環境，沒設定連線字串時資料存在記憶體，方便快速試用。其他環境沒有資料庫就拒絕啟動，不會因為漏了一個設定，資料就默默存在記憶體裡、重開就不見。
+
 ### Demo 看板
 
-最快的方式：Windows 在 repo 根目錄雙擊 `demo.cmd`（macOS / Linux 跑 `bash scripts/demo.sh`）。它會建置 API、在 port 5080 啟動，然後打開 <http://localhost:5080/demo/>。關掉視窗或按 Ctrl+C 就停止。資料存在記憶體，每次啟動都是乾淨的。
+最快的方式：Windows 在 repo 根目錄雙擊 `demo.cmd`（macOS / Linux 跑 `bash scripts/demo.sh`）。它會先開一個 SQL Server container（`incidents-sql`，用 Docker Desktop 或 WSL 裡的 Docker），再建置 API、更新資料表、在 port 5080 啟動 API，最後打開 <http://localhost:5080/demo/>。關掉視窗或按 Ctrl+C 就停止。資料存在 container 裡，下次打開還在；想清空重來就跑 `demo.cmd -Reset`。不用的時候可以跑 `docker stop incidents-sql`，把 SQL Server 佔的記憶體放出來。
 
 看板分成三塊：
 
-- **設備監控（模擬）**：四台機台每秒回報一次溫度。按「模擬過熱」溫度就會往上升，超過 90°C 監控會自己呼叫 `POST /incidents` 開單。同一台機台同時只會有一張還沒結案的單，結案後機台會降回正常溫度。也可以打開「自動隨機出狀況」，讓機台隨機出問題。在真的工廠裡，這一塊會是設備自動化或監控系統，呼叫的是同一支 API。
+- **設備監控（模擬）**：四台機台每秒回報一次溫度。按「模擬過熱」溫度就會往上升，超過 90°C 監控會自己呼叫 `POST /incidents` 開單，並帶上 `Idempotency-Key`，重送也不會開出第二張。同一台機台同時只會有一張還沒結案的單，結案後機台會降回正常溫度。也可以打開「自動隨機出狀況」，讓機台隨機出問題。在真的工廠裡，這一塊會是設備自動化或監控系統，呼叫的是同一支 API。
 - **異常看板**：Open / Assigned / Resolved 三欄。可以指派、結案，也可以人工回報，或按「直接結案（會被擋）」故意跳步，看 API 回 409 擋下。
 - **API 呼叫紀錄**：這個畫面送出的每個請求和回應碼。看板每 2 秒更新一次，所以從別的地方做的變更（curl，或 AI 透過 MCP）也會出現，並標成「外部」。
 
@@ -111,15 +114,30 @@ log 都寫到 stderr，因為 stdout 是用來傳 MCP 訊息的。
 
 | 方法 | 路徑 | 說明 |
 |---|---|---|
-| POST | `/incidents` | `{"title": "...", "description": "..."}` → 201 |
+| POST | `/incidents` | `{"title": "...", "description": "..."}` → 201。可以帶 `Idempotency-Key` header，見下方 |
 | GET | `/incidents`、`/incidents/{id}` | |
 | POST | `/incidents/{id}/assign` | `{"assignee": "..."}`，只有 `Open` 可以，不然回 409 |
 | POST | `/incidents/{id}/resolve` | `{"resolution": "..."}`，只有 `Assigned` 可以，不然回 409 |
-| GET | `/health` | 正常回 200，不正常回 503 |
-| GET | `/` | 服務名稱和目前跑的版本（commit SHA） |
+| GET | `/health` | Liveness：程式本身正常回 200，不正常回 503 |
+| GET | `/health/ready` | Readiness：多檢查連不連得到資料庫 |
+| GET | `/` | 服務名稱、目前跑的版本（commit SHA）和資料存在哪裡（`SqlServer` 或 `InMemory`） |
 | GET | `/openapi/v1.json` | 給 APIM 匯入 API 用 |
 
-錯誤：輸入不對或 JSON 壞掉 → 400，找不到 → 404，狀態順序不對 → 409。
+錯誤：輸入不對或 JSON 壞掉 → 400，找不到 → 404，狀態順序不對、或是被別人先改了 → 409，同一個 `Idempotency-Key` 拿來送不同內容 → 422。
+
+## 資料和事件
+
+**儲存**：API 用 EF Core 把資料存在 SQL Server。每個服務有自己的資料庫，Notifier 不會直接讀 API 的表。表結構的改動是 EF Core migrations，放在 `src/Incidents.Infrastructure/Persistence/Migrations`。有人改了資料模型卻忘了產生 migration，會有一個測試失敗。
+
+**更新資料表**：`dotnet Incidents.Api.dll migrate` 會套用還沒跑過的 migrations，做完就結束。部署時先跑這一步，再換新版本的程式：這裡是 Kubernetes Job，Azure 上是 Container Apps Job。API 啟動時不自動 migrate，因為好幾個副本同時啟動會搶著改表。新舊版本會同時跑一段時間（退版時舊版也會回來），所以 migration 不能讓舊版程式壞掉：先加新欄位，等確定不會退版了，下一次再刪舊欄位。
+
+**兩個人同時改同一筆**：每一列都有一個 `rowversion` 欄位，SQL Server 每次更新都會換一個新值。Alice 和 Bob 同時打開同一張單、都按了指派，後存的那個會發現版本不一樣，收到 409，不會默默蓋掉前一個人的修改。
+
+**事件不會掉：outbox**：以前「存資料」和「送事件」是分開的兩步，中間 Event Hub 剛好斷線的話，單子改了、事件卻沒了。現在事件會跟資料在同一個 transaction 寫進 `OutboxMessages` 表，要嘛都存進去，要嘛都沒存。API 裡的背景程式會讀這張表，照順序把事件送到 Event Hub，送成功才標記已送；失敗的話留著，等待時間逐次加長再重試。API 開好幾個副本時，用 SQL Server 的鎖（`sp_getapplock`）讓同一時間只有一個副本在送，順序才不會亂；那個副本掛了，鎖會自動放開，換別台接手。
+
+outbox 有可能把同一個事件送兩次：送出去之後、標記已送之前程式剛好掛了。所以每個事件都帶一個 `EventId`，接收端要跳過處理過的 ID。Event Hub 本身也是「至少送到一次」。
+
+**重送不會變兩張單**：呼叫端不確定 `POST /incidents` 有沒有成功時（逾時、斷線），可以帶同一個 `Idempotency-Key` header 再送一次。API 會回傳第一次建立的那張單，加上 `Idempotent-Replayed: true`，不會再開一張。key 保留 24 小時；同一個 key 拿來送不同內容會回 422。
 
 ## 自動化流程
 
@@ -165,9 +183,9 @@ workflow 裡用到的 action 都鎖在完整的 commit SHA，不用 `v4` 這種 
 
 同樣兩個 image 也能跑在 Kubernetes 上。`k8s/base` 是設定檔本體，`k8s/overlays/kind` 把 image 改成本機 build 好的版本，不從 GHCR 拉。
 
-CI 裡的 `Kubernetes (kind)` job 會用 [kind](https://kind.sigs.k8s.io/)（在 Docker 裡跑的 Kubernetes）在 GitHub 的機器上開一個叢集，把兩個 image 載進去、套用設定、等部署完成，再透過 Service 跑 smoke test，並確認跑起來的版本等於這次的 commit SHA。失敗時會印出 Pod、事件和 log。
+CI 裡的 `Kubernetes (kind)` job 會用 [kind](https://kind.sigs.k8s.io/)（在 Docker 裡跑的 Kubernetes）在 GitHub 的機器上開一個叢集，把兩個 image 載進去，把資料庫密碼和連線字串建成 Secret，再套用設定。kind 的 overlay 會多開一個 SQL Server Pod；正式環境則是用雲端託管的資料庫。接著等 migration Job 做完、部署完成，再透過 Service 跑 smoke test，並確認跑起來的版本等於這次的 commit SHA。失敗時會印出 Pod、事件和 log。
 
-`incidents` 這個 namespace 用的是 `restricted` 等級，也就是 Kubernetes 內建最嚴格的 Pod 安全規定，不符合的 Pod 會直接被拒絕。所以每個 container 都要：不用 root 跑、禁止提升權限、拿掉所有 Linux capabilities、用預設的 seccomp 設定、根目錄唯讀（只有 `/tmp` 可寫）。資料存在記憶體，所以每個服務只開 1 份。
+`incidents` 這個 namespace 用的是 `restricted` 等級，也就是 Kubernetes 內建最嚴格的 Pod 安全規定，不符合的 Pod 會直接被拒絕。所以每個 container 都要：不用 root 跑、禁止提升權限、拿掉所有 Linux capabilities、用預設的 seccomp 設定、根目錄唯讀（只有 `/tmp` 可寫）。只有 SQL Server 例外，它要寫資料檔，所以根目錄不是唯讀。API 開 2 份；Notifier 的通知清單還存在記憶體，所以先開 1 份。
 
 在本機試（需要 Docker、kind、kubectl）：
 
@@ -176,7 +194,12 @@ docker build -t ghcr.io/kjlavender/incident-api:ci --build-arg APP_VERSION=local
 docker build -t ghcr.io/kjlavender/incident-notifier:ci -f src/Incidents.Notifier/Dockerfile .
 kind create cluster --name incidents
 kind load docker-image ghcr.io/kjlavender/incident-api:ci ghcr.io/kjlavender/incident-notifier:ci --name incidents
+pw="Aa1-$(openssl rand -hex 12)"
+kubectl create namespace incidents
+kubectl -n incidents create secret generic incident-sql --from-literal=sa-password="$pw"
+kubectl -n incidents create secret generic incident-db --from-literal=connection-string="Server=incident-sql;Database=incidents;User Id=sa;Password=$pw;TrustServerCertificate=True"
 kubectl apply -k k8s/overlays/kind
+kubectl -n incidents wait --for=condition=complete job/incident-db-migrate --timeout=300s
 kubectl -n incidents rollout status deployment/incident-api
 kubectl -n incidents port-forward svc/incident-api 5080:80 &
 bash scripts/smoke-test.sh http://localhost:5080
@@ -229,7 +252,7 @@ Azure 照用量收費。先設預算警示，每次練完就把 Resource Group �
 
 ## 已知限制
 
-- 資料存在記憶體，重開就沒了，而且只能跑一個 API 副本。
-- 事件是存檔之後才發。如果那一刻 Event Hub 掛了，資料有存到但事件會掉。常見解法是加一張 outbox 表，這裡還沒做。
+- Azure 的部署（Bicep 和 CD）還沒建立 SQL 資料庫。在那之前，API 在 Azure 上會拒絕啟動，所以 `AZURE_DEPLOY_ENABLED` 是關著的。
+- Notifier 還不會跳過重複的 `EventId`，通知清單也還存在記憶體。
 - Notifier 開對外連線只是為了展示 `/notifications`。
 - APIM 的 `rate-limit` policy 和各 tier 支援的功能會變動，要用之前先看 Azure 官方文件。

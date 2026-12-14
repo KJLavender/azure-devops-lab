@@ -13,13 +13,6 @@ using ModelContextProtocol.Protocol;
 
 namespace Incidents.Mcp.Tests;
 
-/// <summary>測試時不送 Event Hub。</summary>
-public sealed class NoopPublisher : IEventPublisher
-{
-    public Task PublishAsync(IReadOnlyList<Incidents.Domain.IncidentStatusChanged> events, CancellationToken ct) =>
-        Task.CompletedTask;
-}
-
 /// <summary>
 /// 在記憶體裡把整條路接起來：MCP client ⇄（兩條 Pipe）⇄ MCP server → HttpClient → 真的 Incident API。
 /// 跟 VS Code 透過 stdio 連線一樣，只是把 stdin/stdout 換成記憶體裡的 Pipe。
@@ -27,15 +20,8 @@ public sealed class NoopPublisher : IEventPublisher
 public sealed class McpFixture : IAsyncLifetime
 {
     private readonly WebApplicationFactory<Program> _api = new WebApplicationFactory<Program>()
-        .WithWebHostBuilder(b =>
-        {
-            b.UseEnvironment("Testing");
-            b.ConfigureServices(s =>
-            {
-                s.RemoveAll<IEventPublisher>();
-                s.AddSingleton<IEventPublisher, NoopPublisher>();
-            });
-        });
+        // Testing 環境：資料存在記憶體，事件只寫 log，不需要資料庫和 Event Hub
+        .WithWebHostBuilder(b => b.UseEnvironment("Testing"));
 
     private readonly Pipe _clientToServer = new();
     private readonly Pipe _serverToClient = new();
