@@ -1,3 +1,4 @@
+using Azure.Identity;
 using Azure.Monitor.OpenTelemetry.AspNetCore;
 using Incidents.Api;
 using Incidents.Application;
@@ -24,7 +25,8 @@ builder.Services.AddHealthChecks()
 
 // 有設定 Application Insights 才送監控資料；本機和測試不送。
 if (!string.IsNullOrWhiteSpace(builder.Configuration["APPLICATIONINSIGHTS_CONNECTION_STRING"]))
-    builder.Services.AddOpenTelemetry().UseAzureMonitor();
+    // Application Insights 關掉了金鑰上傳，要用 Managed Identity（AZURE_CLIENT_ID 指定哪一個）登入才能送
+    builder.Services.AddOpenTelemetry().UseAzureMonitor(o => o.Credential = new DefaultAzureCredential());
 
 var app = builder.Build();
 

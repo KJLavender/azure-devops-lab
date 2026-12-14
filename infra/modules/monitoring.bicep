@@ -23,6 +23,9 @@ resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
   properties: {
     Application_Type: 'web'
     WorkspaceResourceId: workspace.id
+    // 關掉用 instrumentation key 上傳：只有被授權的 Managed Identity 能送資料，
+    // 連線字串外流也沒辦法拿來灌假資料
+    DisableLocalAuth: true
   }
 }
 

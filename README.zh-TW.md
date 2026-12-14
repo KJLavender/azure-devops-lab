@@ -38,10 +38,11 @@ src/
   Incidents.Mcp/             MCP server，讓 AI 助手能把 API 當工具用
 tests/                       Domain、API、Notifier、MCP server 的 xUnit 測試，
                              以及 SQL Server 的整合測試（Testcontainers）
-infra/                       所有 Azure 資源的 Bicep，以及 KQL 查詢
+infra/                       服務用到的 Azure 資源（Bicep）；infra/platform 是平台層
+                             （Resource Group、權限、政策、預算）；以及 KQL 查詢
 k8s/                         Kubernetes 設定檔（kustomize）：base 和給 kind 用的 overlay
 .github/workflows/           ci.yml、cd.yml、deploy.yml
-scripts/                     smoke test、退版、APIM 檢查、OIDC 設定
+scripts/                     Demo、smoke test、退版、APIM 檢查、Azure 平台設定
 ```
 
 從記憶體換成 SQL Server，只在 `Infrastructure` 加了類別。商業規則沒有改；`Incident` 只是把 setter 改成 private，並多一個 private 建構子，讓 EF Core 能從資料庫讀回來。
@@ -149,7 +150,7 @@ restore → build → 測試 → 把 API 跑起來做 smoke test → build 兩�
 
 APIM 故意放在最後：它會匯入 API 的 OpenAPI 文件，所以要等新版本真的在服務了才能跑。
 
-**OIDC** 的意思是：GitHub 每次給 workflow 一張短期 token，Azure 只信任這個 repo 發出的 token。repo 裡只存三個 ID、沒有密碼，所以沒有東西要定期換，也沒有東西會外洩。
+**OIDC** 的意思是：GitHub 每次給 workflow 一張短期 token，Azure 只信任這個 repo 的 `dev` 或 `prod` Environment 發出的 token。repo 裡只存 ID、沒有密碼，所以沒有東西要定期換，也沒有東西會外洩。
 
 **退版**有兩種做法：
 1. `scripts/rollback-revision.sh dev`：把流量切回 Container Apps 的上一個 revision（版本），不用重新 build。
@@ -207,15 +208,62 @@ bash scripts/smoke-test.sh http://localhost:5080
 
 ## 部署到 Azure
 
-Azure 照用量收費。先設預算警示，每次練完就把 Resource Group 刪掉。
+Azure 照用量收費，每次練完就把 Resource Group 刪掉。
 
-1. `az login`，然後跑 `bash scripts/setup-azure-oidc.sh <owner>/azure-devops-lab`，它會印出三個 ID。
-2. 在 GitHub repo 加上 secrets：`AZURE_CLIENT_ID`、`AZURE_TENANT_ID`、`AZURE_SUBSCRIPTION_ID`。建立 `dev` 和 `prod` 兩個 Environment，`prod` 設定 Required reviewers。最後把 repo variable `AZURE_DEPLOY_ENABLED` 設成 `true`。在這之前 CD 會自己跳過，不會因為還沒接 Azure 就每次合併都失敗。
+Azure 這邊分成兩層，由不同的人負責：
+
+- **平台層**（`infra/platform`，由訂用帳戶的 Owner 用 `scripts/setup-azure-platform.sh` 跑一次）：兩個 Resource Group、誰可以部署進去、Azure Policy、預算。在公司裡通常是平台組或雲端組負責。
+- **應用層**（`infra/main.bicep`，由 CD 部署）：服務自己需要的所有資源，都放在自己的 Resource Group 裡。
+
+平台層設定了這些：
+
+- **每個環境各自的部署身分**：dev 和 prod 各有一個 GitHub OIDC 身分，只信任自己那個 GitHub Environment 發出的 token，權限也只在自己的 Resource Group 裡。dev 的 pipeline 出問題，碰不到 prod。
+- **指派角色有限制**：CD 要幫服務的 Managed Identity 開 Event Hub、Storage、Application Insights 的權限，所以部署身分有「Role Based Access Control Administrator」。但加了 ABAC 條件：只能指派那幾個資料存取角色，而且只能給 Managed Identity。就算 pipeline 被入侵，也沒辦法把 Owner 給別人。
+- **Azure Policy（Deny）**：以下情況會直接被拒絕部署：
+  - SQL 開了密碼登入
+  - Storage 開了金鑰存取
+  - Event Hub 或 Service Bus 開了金鑰
+  - Container App 允許 HTTP 或沒有 Managed Identity
+  - 資源放在允許以外的區域
+- **預算**：每月花費到 80%，或預估會超過 100% 時，寄信給訂用帳戶的 Owner。
+
+更大的公司會把 dev 和 prod 放在不同的訂用帳戶（Azure 的 landing zone 做法），帳單、權限、網路都分開。一個訂用帳戶、兩個 Resource Group，是它的簡化版。
+
+步驟：
+
+1. 用 Owner 帳號 `az login`，然後跑 `bash scripts/setup-azure-platform.sh <owner>/azure-devops-lab`。它會：
+   - 註冊 resource provider
+   - 建立兩個部署身分和兩個 Resource Group
+   - 套用權限規則、政策和預算
+   - 把兩個身分的 client ID 分別存成 GitHub `dev` / `prod` Environment 的 `AZURE_CLIENT_ID` secret
+
+   最後到 `prod` Environment 設定 Required reviewers。
+2. 把 repo variable `AZURE_DEPLOY_ENABLED` 設成 `true`。在這之前 CD 會自己跳過，不會因為還沒接 Azure 就每次合併都失敗。
 3. 推上 `main`。第一次 CI 跑完後，把 GHCR 上的兩個 package（`incident-api`、`incident-notifier`）設成 public，Container Apps 才拉得到。
 4. 手動跑 CD workflow，或等下一次 push。
-5. 清掉：`az group delete -n rg-incident-dev --yes`（還有 `rg-incident-prod`）。
+5. 清掉：`az group delete -n rg-incident-dev --yes`（還有 `rg-incident-prod`）。下次部署前要再跑一次平台腳本。
 
-區域：dev 用 `AZURE_LOCATION`（預設 `eastasia`），prod 用 `AZURE_LOCATION_PROD`（預設 `southeastasia`）。免費試用的訂用帳戶整個只能有 1 個 Container Apps 環境。repo variable `SHARE_CONTAINERAPPS_ENV=true` 時，prod 的兩個服務會跑在 dev 的環境裡；Event Hub、Storage、監控、APIM、身分這些仍然各自分開。這樣 prod 的容器 console log 會進到 dev 的 Log Analytics，但追蹤資料還是進 prod 的 Application Insights。一般付費的訂用帳戶不要設這個變數，每個環境就會各自建立。可選：在 `infra/main.*.bicepparam` 的 `alertEmail` 填信箱，就會建立「5 分鐘內失敗請求太多就寄信」的告警。
+**CD 部署的內容和順序：**
+
+1. 基礎設施，這時 API 還在跑舊版本。包括：
+   - Azure SQL
+   - 每個服務各一個 user-assigned Managed Identity，另外一個給 migration 用
+   - 這些身分的權限、Event Hub、監控
+   - migration Job
+2. 執行 migration Job：一個跑 `Incidents.Api migrate` 的 Container Apps Job。它的身分是 SQL 的 Entra 管理員，會更新資料表，並把 API 的身分建成資料庫使用者，只給讀寫權限。
+3. 部署新版本的 API 和 Notifier，然後檢查：
+   - 新 revision 已經 ready
+   - 跑的是新版本
+   - smoke test 通過
+   - Notifier 有收到事件
+4. 部署 APIM。
+
+**完全沒有密碼或金鑰**：SQL 只接受 Microsoft Entra 登入，每個服務用自己的 Managed Identity 登入，連線字串裡沒有密碼。Application Insights 關掉了用金鑰上傳，服務也是用自己的身分送監控資料。Container App 裡沒有任何 secret。
+
+**Azure SQL 免費方案**：每個資料庫每月免費 100,000 vCore 秒和 32 GB。免費額度用完時，資料庫會暫停到下個月，不會開始收費。API 的 readiness 每 5 秒檢查一次資料庫，資料庫會一直醒著，所以連續開著大約兩三天就會用完。正式環境會用付費的方案。另外，SQL 目前用公開端點、只允許 Azure 內部的服務連線。正式環境會改用 Private Endpoint，但 Container Apps 環境要先放進 VNet 才能做到。
+
+
+區域：dev 在 `eastasia`，prod 在 `southeastasia`（跑平台腳本時可以用 `DEV_LOCATION` / `PROD_LOCATION` 改）。免費試用的訂用帳戶整個只能有 1 個 Container Apps 環境。repo variable `SHARE_CONTAINERAPPS_ENV=true` 時，prod 的兩個服務會跑在 dev 的環境裡；SQL、Event Hub、Storage、監控、APIM、身分這些仍然各自分開。平台腳本只多給 prod 的部署身分一個權限：一個自訂角色，只能「讀取」和「加入」dev 的環境。這樣 prod 的容器 console log 會進到 dev 的 Log Analytics，但追蹤資料還是進 prod 的 Application Insights。一般付費的訂用帳戶不要設這個變數，每個環境就會各自建立。可選：在 `infra/main.*.bicepparam` 的 `alertEmail` 填信箱，就會建立「5 分鐘內失敗請求太多就寄信」的告警。
 
 ## 目前進度
 
@@ -252,7 +300,6 @@ Azure 照用量收費。先設預算警示，每次練完就把 Resource Group �
 
 ## 已知限制
 
-- Azure 的部署（Bicep 和 CD）還沒建立 SQL 資料庫。在那之前，API 在 Azure 上會拒絕啟動，所以 `AZURE_DEPLOY_ENABLED` 是關著的。
 - Notifier 還不會跳過重複的 `EventId`，通知清單也還存在記憶體。
 - Notifier 開對外連線只是為了展示 `/notifications`。
 - APIM 的 `rate-limit` policy 和各 tier 支援的功能會變動，要用之前先看 Azure 官方文件。

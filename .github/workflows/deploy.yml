@@ -34,8 +34,6 @@ jobs:
       IMAGE_TAG: ${{ inputs.image_tag }}
       FORCE_HEALTH_FAIL: ${{ inputs.force_health_fail }}
       RG: rg-incident-${{ inputs.environment }}
-      # dev、prod 放不同區域：免費試用的訂用帳戶，每個區域只能有 1 個 Container Apps 環境
-      LOCATION: ${{ inputs.environment == 'prod' && (vars.AZURE_LOCATION_PROD || 'southeastasia') || (vars.AZURE_LOCATION || 'eastasia') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,8 +68,12 @@ jobs:
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Resource group
-        run: az group create -n "$RG" -l "$LOCATION" --tags project=azure-devops-lab -o none
+      # Resource Group、部署權限、Azure Policy 由平台層建立（scripts/setup-azure-platform.sh），
+      # 這個部署身分只有這個 RG 的權限，沒辦法自己建 RG
+      - name: Check the resource group exists
+        run: |
+          az group show -n "$RG" -o none 2>/dev/null || {
+            echo "::error::$RG does not exist or this identity has no access. Run scripts/setup-azure-platform.sh first."; exit 1; }
 
       # 免費試用整個訂用帳戶只能有 1 個 Container Apps 環境。
       # repo variable SHARE_CONTAINERAPPS_ENV=true 時，prod 改用 dev 的環境（其他資源照樣分開）。
@@ -100,7 +102,41 @@ jobs:
             --result-format ResourceIdOnly | tee whatif.txt
           { echo "### What-if ($ENVIRONMENT)"; echo '```'; cat whatif.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      # 第一段：先部署服務，APIM 先不動（deployApim=false）。
+      # 第一段：基礎設施（SQL、身分、權限、Event Hub、migration Job）。API 和 Notifier 先不動（deployApps=false），
+      # 還在跑舊版本。
+      - name: Deploy Bicep (infrastructure and migration job)
+        id: infra
+        env:
+          API_IMAGE: ${{ steps.img.outputs.api }}
+          NOTIFIER_IMAGE: ${{ steps.img.outputs.notifier }}
+          SHARED_ENV_PARAMS: ${{ steps.sharedenv.outputs.params }}
+        run: |
+          # shellcheck disable=SC2086
+          az deployment group create -g "$RG" -n "cd-$GITHUB_RUN_ID-infra"             -f infra/main.bicep -p "infra/main.$ENVIRONMENT.bicepparam"             -p apiImage="$API_IMAGE" notifierImage="$NOTIFIER_IMAGE"                appVersion="$IMAGE_TAG" forceHealthFail="$FORCE_HEALTH_FAIL"                $SHARED_ENV_PARAMS deployApps=false deployApim=false             --query properties.outputs -o json > infra-outputs.json
+          echo "job=$(jq -r .migrationJobName.value infra-outputs.json)" >> "$GITHUB_OUTPUT"
+
+      # 第二段：先更新資料表，再換新版程式。migration 要向下相容（先加欄位、之後才刪），
+      # 所以這段時間還在跑的舊版本不會壞掉。
+      - name: Migrate the database
+        env:
+          JOB: ${{ steps.infra.outputs.job }}
+        run: |
+          execution=$(az containerapp job start -g "$RG" -n "$JOB" --query name -o tsv)
+          echo "started $execution"
+          for i in $(seq 1 60); do
+            status=$(az containerapp job execution show -g "$RG" -n "$JOB" --job-execution-name "$execution" --query properties.status -o tsv)
+            case "$status" in
+              Succeeded) echo "migration succeeded (after $i check(s))"; exit 0 ;;
+              Failed|Stopped|Degraded)
+                echo "::error::migration $status"
+                az containerapp job logs show -g "$RG" -n "$JOB" --execution "$execution" --container migrate --format text 2>/dev/null | tail -40 || true
+                exit 1 ;;
+            esac
+            echo "migration: ${status:-starting} ($i)"; sleep 10
+          done
+          echo "::error::migration did not finish in 10 minutes"; exit 1
+
+      # 第三段：部署新版本的服務，APIM 先不動（deployApim=false）。
       # APIM 會從 API 抓 OpenAPI 文件，要等新版本真的上線、驗證過再部署它，不然會抓到舊版。
       - name: Deploy Bicep (apps)
         id: deploy
