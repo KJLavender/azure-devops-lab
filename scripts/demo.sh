@@ -39,6 +39,8 @@ else
   echo "==> 啟動 SQL Server container（之前的資料還在）"
   docker start "$SQL_NAME" >/dev/null
 fi
+# 本機 Demo 不用登入：API 用一個開發用的假身分，看板會用 X-Demo-User 告訴 API 是誰做的
+export Auth__Enabled=false
 export ConnectionStrings__Incidents="Server=127.0.0.1,$SQL_PORT;Database=incidents;User Id=sa;Password=$(cat "$PASSWORD_FILE");TrustServerCertificate=True"
 
 echo "==> 建置 API（第一次會比較久）"

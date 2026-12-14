@@ -19,6 +19,20 @@ public interface IIncidentRepository
     /// <exception cref="ConcurrencyConflictException">讀出來之後，這筆資料已經被別人改過。</exception>
     Task UpdateAsync(Incident incident, CancellationToken ct);
     Task<IdempotencyRecord?> FindIdempotencyKeyAsync(string key, CancellationToken ct);
+    /// <summary>這張單的所有狀態改變：誰、什麼時候、從什麼變成什麼（稽核紀錄，不會被清掉）。</summary>
+    Task<IReadOnlyList<IncidentHistoryEntry>> HistoryAsync(Guid id, CancellationToken ct);
+}
+
+/// <summary>稽核紀錄的一筆。跟 Incident 的修改在同一個 transaction 寫入。</summary>
+public sealed record IncidentHistoryEntry(
+    Guid IncidentId,
+    string? FromStatus,
+    string ToStatus,
+    string ChangedBy,
+    DateTimeOffset OccurredAt)
+{
+    public static IncidentHistoryEntry From(IncidentStatusChanged e) =>
+        new(e.IncidentId, e.From?.ToString(), e.To.ToString(), e.ChangedBy, e.OccurredAt);
 }
 
 /// <summary>
@@ -50,11 +64,12 @@ public sealed record IncidentDto(
     string? AssignedTo,
     string? Resolution,
     DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt)
+    DateTimeOffset UpdatedAt,
+    string ReportedBy)
 {
     public static IncidentDto From(Incident i) => new(
         i.Id, i.Title, i.Description, i.Status.ToString(),
-        i.AssignedTo, i.Resolution, i.CreatedAt, i.UpdatedAt);
+        i.AssignedTo, i.Resolution, i.CreatedAt, i.UpdatedAt, i.ReportedBy);
 }
 
 /// <param name="Replayed">true 代表這是重送的請求，回的是第一次建立的那筆，沒有新開單。</param>

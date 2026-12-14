@@ -54,7 +54,7 @@ Moving from in-memory storage to SQL Server only added classes in `Infrastructur
 Needs the .NET 10 SDK, and Docker for the SQL Server parts.
 
 ```bash
-dotnet test                                   # 57 tests; 7 of them start SQL Server in Docker
+dotnet test                                   # 66 tests; 8 of them start SQL Server in Docker
 dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
@@ -108,6 +108,7 @@ Settings (environment variables):
 
 - `INCIDENT_API_URL`: where the API is. Default `http://localhost:5080`. It can also be an APIM URL with a path, such as `https://<apim>.azure-api.net/incidents-api`; the path is kept.
 - `APIM_SUBSCRIPTION_KEY`: sent as `Ocp-Apim-Subscription-Key` when set.
+- `INCIDENT_API_SCOPE`: set it to use the API on Azure, for example `api://<client-id>/access_as_user`. The server then gets a token for whoever is signed in with `az login` (Azure CLI is pre-authorized for this scope), and the API applies that person's roles.
 
 Logs go to stderr, because stdout carries the MCP messages.
 
@@ -117,16 +118,37 @@ Tip: keep <http://localhost:5080/demo/> open next to the chat. Each change the a
 
 | Method | Path | Notes |
 |---|---|---|
-| POST | `/incidents` | `{"title": "...", "description": "..."}` → 201. Optional `Idempotency-Key` header, see below |
-| GET | `/incidents`, `/incidents/{id}` | |
-| POST | `/incidents/{id}/assign` | `{"assignee": "..."}`. Only from `Open`, otherwise 409 |
-| POST | `/incidents/{id}/resolve` | `{"resolution": "..."}`. Only from `Assigned`, otherwise 409 |
+| POST | `/v1/incidents` | `{"title": "...", "description": "..."}` → 201. Optional `Idempotency-Key` header, see below. Role `Incidents.Report` |
+| GET | `/v1/incidents`, `/v1/incidents/{id}` | Any of the three roles |
+| GET | `/v1/incidents/{id}/history` | Audit trail: every status change, who made it and when. Any role |
+| POST | `/v1/incidents/{id}/assign` | `{"assignee": "..."}`. Only from `Open`, otherwise 409. Role `Incidents.Resolve` |
+| POST | `/v1/incidents/{id}/resolve` | `{"resolution": "..."}`. Only from `Assigned`, otherwise 409. Role `Incidents.Resolve` |
 | GET | `/health` | Liveness: 200 while the process works, 503 when not |
 | GET | `/health/ready` | Readiness: also checks the database |
 | GET | `/` | Service name, running version (commit SHA) and storage (`SqlServer` or `InMemory`) |
 | GET | `/openapi/v1.json` | Used by APIM to import the API |
 
-Errors: bad input or broken JSON → 400, unknown id → 404, wrong status order or someone else changed the incident first → 409, an `Idempotency-Key` reused with different content → 422.
+The old paths without `/v1` still work, so callers that haven't moved don't break. Their responses carry `Deprecation: true` and a `Link` header pointing to the `/v1` path, and they're left out of the OpenAPI document.
+
+Errors: no token or a bad one → 401, signed in but missing the role → 403, bad input or broken JSON → 400, unknown id → 404, wrong status order or someone else changed the incident first → 409, an `Idempotency-Key` reused with different content → 422.
+
+## Sign-in and roles
+
+On Azure, every `/v1/incidents` call needs a Microsoft Entra ID token. The API checks the token, then the app roles in it:
+
+| Role | Can | Typical holder |
+|---|---|---|
+| `Incidents.Read` | View incidents and their history | Managers, dashboards |
+| `Incidents.Report` | Report incidents | The equipment monitoring system, line operators |
+| `Incidents.Resolve` | Assign and resolve | Engineers |
+
+The roles are defined on the `incident-api-<env>` app registration, which the platform script creates. To give someone access, assign roles in the Entra admin center: Enterprise applications → `incident-api-<env>` → Users and groups. A system such as the equipment monitor gets the role for its own identity and signs in with client credentials. `/health`, `/` and `/openapi` don't need a token.
+
+**Audit trail.** Every change records who made it: the person's email, or `app:<client id>` for a system. It goes into an `IncidentHistory` table in the same transaction as the change. The outbox gets cleaned up; this table doesn't. The event sent to the Notifier carries it too (`ChangedBy`).
+
+**Without Entra ID.** The API refuses to start on Azure without `Auth__TenantId` and `Auth__Audience`, so a missing setting can't leave it open. Locally, in tests, and anywhere `Auth__Enabled=false` is set on purpose (the demo script, CI's smoke test, kind), every request is treated as a signed-in development user with all roles. The `X-Demo-User` header sets the name that goes into the audit trail. The demo board uses "值班工程師" (on-call engineer) for manual actions and "設備監控 EQ-xx" for the monitor. The MCP server sends "AI 助手（MCP）", so the history shows when the AI made a change. This header is ignored when Entra ID is on.
+
+**CD.** The deploy identity holds all three roles. CD checks that a request without a token gets 401, then runs the smoke test with a token from `az account get-access-token`.
 
 ## Data and events
 

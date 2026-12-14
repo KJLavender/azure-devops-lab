@@ -81,6 +81,8 @@ if (-not $exists) {
 $password = (Get-Content $passwordFile -Raw).Trim()
 # 本機用 sa 帳號比較簡單；雲端是用 Managed Identity 登入 Azure SQL，沒有密碼。
 # 用 127.0.0.1 不用 localhost：localhost 會先試 IPv6，WSL 的 Docker 只轉 IPv4，會卡很久才失敗
+# 本機 Demo 不用登入：API 用一個開發用的假身分，看板會用 X-Demo-User 告訴 API 是誰做的
+$env:Auth__Enabled = "false"
 $env:ConnectionStrings__Incidents = "Server=127.0.0.1,$sqlPort;Database=incidents;User Id=sa;Password=$password;TrustServerCertificate=True"
 
 # 4. 如果之前的 API 還開著，先關掉

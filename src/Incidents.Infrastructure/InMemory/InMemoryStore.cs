@@ -15,6 +15,7 @@ public sealed class InMemoryStore
     internal readonly Dictionary<Guid, Incident> Incidents = [];
     internal readonly List<OutboxMessage> Outbox = [];
     internal readonly Dictionary<string, IdempotencyRecord> Keys = [];
+    internal readonly List<IncidentHistoryEntry> History = [];
     internal readonly SemaphoreSlim DispatchLock = new(1, 1);
     internal long NextSequence;
 }
@@ -63,6 +64,12 @@ public sealed class InMemoryIncidentRepository(InMemoryStore store, TimeProvider
         lock (store.Gate) return Task.FromResult(store.Keys.GetValueOrDefault(key));
     }
 
+    public Task<IReadOnlyList<IncidentHistoryEntry>> HistoryAsync(Guid id, CancellationToken ct)
+    {
+        lock (store.Gate)
+            return Task.FromResult<IReadOnlyList<IncidentHistoryEntry>>(store.History.Where(h => h.IncidentId == id).ToList());
+    }
+
     private void AddToOutbox(Incident incident)
     {
         var now = clock.GetUtcNow();
@@ -71,6 +78,7 @@ public sealed class InMemoryIncidentRepository(InMemoryStore store, TimeProvider
             var message = OutboxMessage.From(e, now);
             message.AssignSequence(++store.NextSequence);
             store.Outbox.Add(message);
+            store.History.Add(IncidentHistoryEntry.From(e));
         }
         incident.ClearPendingEvents();
     }

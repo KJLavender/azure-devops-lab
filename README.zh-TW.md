@@ -54,7 +54,7 @@ scripts/                     Demo、smoke test、退版、APIM 檢查、Azure �
 需要 .NET 10 SDK；SQL Server 的部分需要 Docker。
 
 ```bash
-dotnet test                                   # 57 個測試，其中 7 個會用 Docker 開 SQL Server
+dotnet test                                   # 66 個測試，其中 8 個會用 Docker 開 SQL Server
 dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
@@ -108,6 +108,7 @@ API 拒絕時，工具會回一段白話的中文，說明哪裡不對、下一�
 
 - `INCIDENT_API_URL`：API 的網址，預設 `http://localhost:5080`。也可以填 APIM 的網址加路徑，例如 `https://<apim>.azure-api.net/incidents-api`，路徑會保留。
 - `APIM_SUBSCRIPTION_KEY`：有設定就會帶 `Ocp-Apim-Subscription-Key` header。
+- `INCIDENT_API_SCOPE`：要連 Azure 上的 API 時設定，例如 `api://<client-id>/access_as_user`。MCP server 會用目前 `az login` 的身分拿 token（這個 scope 已經預先授權給 Azure CLI），API 依那個人的角色決定能做什麼。
 
 log 都寫到 stderr，因為 stdout 是用來傳 MCP 訊息的。
 
@@ -117,16 +118,46 @@ log 都寫到 stderr，因為 stdout 是用來傳 MCP 訊息的。
 
 | 方法 | 路徑 | 說明 |
 |---|---|---|
-| POST | `/incidents` | `{"title": "...", "description": "..."}` → 201。可以帶 `Idempotency-Key` header，見下方 |
-| GET | `/incidents`、`/incidents/{id}` | |
-| POST | `/incidents/{id}/assign` | `{"assignee": "..."}`，只有 `Open` 可以，不然回 409 |
-| POST | `/incidents/{id}/resolve` | `{"resolution": "..."}`，只有 `Assigned` 可以，不然回 409 |
+| POST | `/v1/incidents` | `{"title": "...", "description": "..."}` → 201。可以帶 `Idempotency-Key` header，見下方。角色 `Incidents.Report` |
+| GET | `/v1/incidents`、`/v1/incidents/{id}` | 三種角色任一種 |
+| GET | `/v1/incidents/{id}/history` | 稽核紀錄：每一次狀態改變、誰做的、什麼時候。任一角色 |
+| POST | `/v1/incidents/{id}/assign` | `{"assignee": "..."}`，只有 `Open` 可以，不然回 409。角色 `Incidents.Resolve` |
+| POST | `/v1/incidents/{id}/resolve` | `{"resolution": "..."}`，只有 `Assigned` 可以，不然回 409。角色 `Incidents.Resolve` |
 | GET | `/health` | Liveness：程式本身正常回 200，不正常回 503 |
 | GET | `/health/ready` | Readiness：多檢查連不連得到資料庫 |
 | GET | `/` | 服務名稱、目前跑的版本（commit SHA）和資料存在哪裡（`SqlServer` 或 `InMemory`） |
 | GET | `/openapi/v1.json` | 給 APIM 匯入 API 用 |
 
-錯誤：輸入不對或 JSON 壞掉 → 400，找不到 → 404，狀態順序不對、或是被別人先改了 → 409，同一個 `Idempotency-Key` 拿來送不同內容 → 422。
+沒有 `/v1` 的舊路徑還能用，還沒改的呼叫端不會壞。但回應會加上 `Deprecation: true`，以及指向 `/v1` 新路徑的 `Link` header，也不會出現在 OpenAPI 文件裡。
+
+錯誤：沒帶 token 或 token 不對 → 401，有登入但沒有這個角色 → 403，輸入不對或 JSON 壞掉 → 400，找不到 → 404，狀態順序不對、或是被別人先改了 → 409，同一個 `Idempotency-Key` 拿來送不同內容 → 422。
+
+## 登入和角色
+
+在 Azure 上，每一個 `/v1/incidents` 的呼叫都要帶 Microsoft Entra ID 的 token。API 會驗證 token，再看 token 裡的角色（app roles）：
+
+| 角色 | 可以做 | 通常給誰 |
+|---|---|---|
+| `Incidents.Read` | 查看異常和稽核紀錄 | 主管、看板 |
+| `Incidents.Report` | 回報異常 | 設備監控系統、產線人員 |
+| `Incidents.Resolve` | 指派、結案 | 工程師 |
+
+角色定義在 `incident-api-<env>` 這個 app registration 上，由平台腳本建立。要讓別人用，就到 Entra 管理中心 → 企業應用程式 → `incident-api-<env>` → 使用者和群組，指派角色。設備監控這類系統，是幫它自己的身分指派角色，再用 client credentials 登入。`/health`、`/`、`/openapi` 不用登入。
+
+**稽核紀錄**：每一次改動都會記下是誰做的：人就記 email，系統就記 `app:<client id>`。它跟改動在同一個 transaction 寫進 `IncidentHistory` 表。outbox 會被清掉，這張表不會。送給 Notifier 的事件也會帶著（`ChangedBy`）。
+
+**沒有 Entra ID 的時候**：在 Azure 上沒設定 `Auth__TenantId` 和 `Auth__Audience`，API 會拒絕啟動，不會因為漏了設定就變成誰都能改。以下這些情況，每個請求都會被當成一個有全部角色的開發用身分：
+- 本機開發
+- 測試
+- 明確設定 `Auth__Enabled=false` 的地方（Demo 腳本、CI 的 smoke test、kind）
+
+這時可以用 `X-Demo-User` header 指定寫進稽核紀錄的名字：
+- **Demo 看板**：手動操作記成「值班工程師」，設備監控記成「設備監控 EQ-xx」。
+- **MCP server**：記成「AI 助手（MCP）」，從紀錄就看得出哪些是 AI 改的。
+
+開了 Entra ID 之後，這個 header 會被忽略。
+
+**CD**：部署身分有全部三個角色。CD 會先確認沒帶 token 會被擋（401），再用 `az account get-access-token` 拿 token 跑 smoke test。
 
 ## 資料和事件
 

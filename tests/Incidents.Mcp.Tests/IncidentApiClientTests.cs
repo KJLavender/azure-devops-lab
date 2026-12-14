@@ -30,9 +30,9 @@ public class IncidentApiClientTests
     private static HttpResponseMessage EmptyList() => new(HttpStatusCode.OK) { Content = new StringContent("[]") };
 
     [Theory]
-    [InlineData("https://apim.example.net/incidents-api", "https://apim.example.net/incidents-api/incidents")]
-    [InlineData("https://apim.example.net/incidents-api/", "https://apim.example.net/incidents-api/incidents")]
-    [InlineData(null, "http://localhost:5080/incidents")]
+    [InlineData("https://apim.example.net/incidents-api", "https://apim.example.net/incidents-api/v1/incidents")]
+    [InlineData("https://apim.example.net/incidents-api/", "https://apim.example.net/incidents-api/v1/incidents")]
+    [InlineData(null, "http://localhost:5080/v1/incidents")]
     public async Task Keeps_the_apim_path_prefix(string? baseUrl, string expected)
     {
         var (client, stub) = Create(baseUrl, null, _ => EmptyList());
