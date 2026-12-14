@@ -20,6 +20,14 @@ param sqlServerFqdn string
 param apiDatabaseName string
 param notifierDatabaseName string
 
+@description('Canary：目前正在服務的 revision。空白代表沒有舊版（第一次部署），新版直接拿 100%')
+param canaryStableRevision string = ''
+
+@description('Canary：新版本先拿多少百分比的流量；0 代表新版拿 100%（正式上線）')
+@minValue(0)
+@maxValue(100)
+param canaryPercent int = 0
+
 // 公開的測試 image 聽 80 port、沒有 /health；我們自己的 image 聽 8080、有 /health
 var apiIsPlaceholder = startsWith(apiImage, 'mcr.microsoft.com/k8se/quickstart')
 var notifierIsPlaceholder = startsWith(notifierImage, 'mcr.microsoft.com/k8se/quickstart')
@@ -76,12 +84,15 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
         targetPort: apiIsPlaceholder ? 80 : 8080
         transport: 'auto'
         allowInsecure: false
-        traffic: [
-          {
-            latestRevision: true
-            weight: 100
-          }
-        ]
+        // canary 時：舊版拿大部分，新版拿一小部分；CD 驗證新版沒問題後再部署一次（canaryPercent=0）切到 100%
+        traffic: empty(canaryStableRevision) || canaryPercent == 0
+          ? [
+              { latestRevision: true, weight: 100 }
+            ]
+          : [
+              { revisionName: canaryStableRevision, weight: 100 - canaryPercent }
+              { latestRevision: true, weight: canaryPercent }
+            ]
       }
     }
     template: {

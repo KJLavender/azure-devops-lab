@@ -141,56 +141,105 @@ jobs:
           }
           for job in $JOBS; do migrate "$job"; done
 
+      # Canary：記下現在正在服務的 API revision。新版本先只拿 10% 的流量，驗證沒問題才切到 100%；
+      # 有問題就把流量切回這個 revision。第一次部署（還沒有舊版）就直接 100%。
+      - name: Find the revision serving traffic now
+        id: stable
+        run: |
+          app="incident-$ENVIRONMENT-api"
+          traffic=$(az containerapp ingress traffic show -g "$RG" -n "$app" -o json 2>/dev/null || echo '[]')
+          stable=$(jq -r 'max_by(.weight) // {} | if .revisionName then .revisionName elif .latestRevision then "LATEST" else "" end' <<<"$traffic")
+          if [ "$stable" = "LATEST" ]; then
+            stable=$(az containerapp show -g "$RG" -n "$app" --query properties.latestReadyRevisionName -o tsv)
+          fi
+          echo "stable revision: ${stable:-none (first deploy)}"
+          echo "revision=$stable" >> "$GITHUB_OUTPUT"
+          echo "percent=$([ -n "$stable" ] && echo 10 || echo 0)" >> "$GITHUB_OUTPUT"
+
       # 第三段：部署新版本的服務，APIM 先不動（deployApim=false）。
       # APIM 會從 API 抓 OpenAPI 文件，要等新版本真的上線、驗證過再部署它，不然會抓到舊版。
-      - name: Deploy Bicep (apps)
+      - name: Deploy Bicep (apps, canary)
         id: deploy
         env:
           API_IMAGE: ${{ steps.img.outputs.api }}
           NOTIFIER_IMAGE: ${{ steps.img.outputs.notifier }}
           SHARED_ENV_PARAMS: ${{ steps.sharedenv.outputs.params }}
+          STABLE: ${{ steps.stable.outputs.revision }}
+          CANARY_PERCENT: ${{ steps.stable.outputs.percent }}
         run: |
           # shellcheck disable=SC2086
           az deployment group create -g "$RG" -n "cd-$GITHUB_RUN_ID-apps" \
             -f infra/main.bicep -p "infra/main.$ENVIRONMENT.bicepparam" \
             -p apiImage="$API_IMAGE" notifierImage="$NOTIFIER_IMAGE" \
                appVersion="$IMAGE_TAG" forceHealthFail="$FORCE_HEALTH_FAIL" \
+               canaryStableRevision="$STABLE" canaryPercent="$CANARY_PERCENT" \
                $SHARED_ENV_PARAMS deployApim=false \
             --query properties.outputs -o json > outputs.json
           echo "api_url=$(jq -r .apiUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
           echo "notifier_url=$(jq -r .notifierUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
           echo "api_app=$(jq -r .apiAppName.value outputs.json)" >> "$GITHUB_OUTPUT"
+          echo "workspace=$(jq -r .logAnalyticsWorkspaceName.value outputs.json)" >> "$GITHUB_OUTPUT"
 
-      - name: Wait for /health and check version
+      - name: Wait for the new revision and check its version
+        id: canary
         env:
-          API: ${{ steps.deploy.outputs.api_url }}
           APP: ${{ steps.deploy.outputs.api_app }}
         run: |
-          # 部署完成後，Container Apps 要等新 revision 準備好才把流量切過去，
-          # 中間一小段時間打到的還是舊版。dev 縮到 0 時，第一次請求也要等容器開起來。
-          # 所以這裡等到下面三件事都成立才算過，最多約 5 分鐘：
+          # 等到下面三件事都成立才算過，最多約 5 分鐘：
           #   1. 這次部署產生的最新 revision 已經 ready（只看網址不夠：新版壞掉時，舊版會繼續服務，
           #      網址看起來一切正常，退版練習時就是這樣被騙過的）
-          #   2. 網址回的版本號是這次的 commit
-          #   3. /health 正常
-          expected="$IMAGE_TAG"
-          app="$APP"
+          #   2. 新 revision 自己的網址回的版本號是這次的 commit
+          #      （canary 時主網址只有 10% 會打到新版，所以直接打新 revision 的網址）
+          #   3. 新 revision 的 /health/ready 正常
           for i in $(seq 1 30); do
-            latest=$(az containerapp show -g "$RG" -n "$app" --query properties.latestRevisionName -o tsv)
-            ready=$(az containerapp show -g "$RG" -n "$app" --query properties.latestReadyRevisionName -o tsv)
-            running=$(curl -sf "$API/" | jq -r .version 2>/dev/null || true)
-            if [ "$latest" = "$ready" ] && [ "$running" = "$expected" ] && curl -sf "$API/health" > /dev/null; then
-              echo "revision $latest is ready, running version: $running (after $i check(s))"; exit 0
+            latest=$(az containerapp show -g "$RG" -n "$APP" --query properties.latestRevisionName -o tsv)
+            ready=$(az containerapp show -g "$RG" -n "$APP" --query properties.latestReadyRevisionName -o tsv)
+            url="https://$(az containerapp revision show -g "$RG" -n "$APP" --revision "$latest" --query properties.fqdn -o tsv)"
+            running=$(curl -sf "$url/" | jq -r .version 2>/dev/null || true)
+            if [ "$latest" = "$ready" ] && [ "$running" = "$IMAGE_TAG" ] && curl -sf "$url/health/ready" > /dev/null; then
+              echo "revision $latest is ready, running version: $running (after $i check(s))"
+              echo "revision=$latest" >> "$GITHUB_OUTPUT"
+              echo "url=$url" >> "$GITHUB_OUTPUT"
+              exit 0
             fi
-            echo "waiting: latest=$latest ready=${ready:-none} running=${running:-none} expected=$expected ($i)"; sleep 10
+            echo "waiting: latest=$latest ready=${ready:-none} running=${running:-none} expected=$IMAGE_TAG ($i)"; sleep 10
           done
           echo "::error::after ~5 minutes: latest revision $latest is not ready (latest ready: ${ready:-none}), or version/health is wrong"
           exit 1
 
-      - name: Smoke test
+      - name: Smoke test (new revision)
+        env:
+          API: ${{ steps.canary.outputs.url }}
+        run: bash scripts/smoke-test.sh "$API"
+
+      # 讓一些真的流量經過主網址（約 10% 會到新版），再到 Application Insights 看新版的錯誤率。
+      # 5xx 超過 5% 就判定失敗，下面的退版步驟會把流量切回舊版。
+      - name: Canary analysis
+        if: steps.stable.outputs.revision != ''
         env:
           API: ${{ steps.deploy.outputs.api_url }}
-        run: bash scripts/smoke-test.sh "$API"
+          REVISION: ${{ steps.canary.outputs.revision }}
+          WORKSPACE: ${{ steps.deploy.outputs.workspace }}
+        run: |
+          for _ in $(seq 1 200); do curl -s -o /dev/null "$API/incidents"; done
+          ws=$(az monitor log-analytics workspace show -g "$RG" -n "$WORKSPACE" --query customerId -o tsv)
+          query="AppRequests | where TimeGenerated > ago(15m) and AppVersion in ('$REVISION', '$IMAGE_TAG') and Name !has 'health'
+                 | summarize total = count(), failed = countif(toint(ResultCode) >= 500)"
+          # 監控資料進來要幾分鐘，最多等 6 分鐘、至少要有 10 個請求才判斷
+          for i in $(seq 1 12); do
+            sleep 30
+            result=$(az monitor log-analytics query -w "$ws" --analytics-query "$query" -o json 2>/dev/null || echo '[]')
+            total=$(jq -r '.[0].total // 0' <<<"$result"); failed=$(jq -r '.[0].failed // 0' <<<"$result")
+            echo "canary $REVISION: $total request(s), $failed 5xx ($i)"
+            if [ "$total" -ge 10 ]; then
+              if [ $((failed * 100)) -gt $((total * 5)) ]; then
+                echo "::error::canary error rate too high: $failed of $total requests failed"; exit 1
+              fi
+              echo "canary looks healthy"; exit 0
+            fi
+          done
+          echo "::warning::not enough telemetry for the canary yet ($total requests); smoke test passed, so promoting anyway"
+
 
       - name: Check Notifier received the events
         env:
@@ -204,9 +253,11 @@ jobs:
           # 第一次部署時權限（RBAC）可能還在生效中，先只警告
           echo "::warning::Notifier has no notifications yet"
 
-      # 第二段：服務驗證過了，再照參數檔原本的設定完整部署一次（prod 會建立或更新 APIM）。
+      # 最後一段：新版驗證過了，再照參數檔原本的設定完整部署一次：
+      #   - canaryPercent 回到預設的 0 → 新版拿 100% 流量（正式上線）
+      #   - prod 會建立或更新 APIM
       # 服務的設定沒變，所以不會多出新的 revision。
-      - name: Deploy Bicep (API gateway)
+      - name: Promote to 100% and deploy the API gateway
         id: gateway
         env:
           API_IMAGE: ${{ steps.img.outputs.api }}
@@ -235,3 +286,18 @@ jobs:
             echo "- Notifier: $NOTIFIER"
             echo "- APIM: $APIM"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # 任何一步失敗：如果之前有舊版，就把流量全部切回舊版，並停用新 revision
+      - name: Roll back traffic to the previous revision
+        if: failure() && steps.stable.outputs.revision != ''
+        env:
+          STABLE: ${{ steps.stable.outputs.revision }}
+        run: |
+          app="incident-$ENVIRONMENT-api"
+          az containerapp ingress traffic set -g "$RG" -n "$app" --revision-weight "$STABLE=100" -o none
+          latest=$(az containerapp show -g "$RG" -n "$app" --query properties.latestRevisionName -o tsv)
+          if [ "$latest" != "$STABLE" ]; then
+            az containerapp revision deactivate -g "$RG" -n "$app" --revision "$latest" -o none || true
+          fi
+          echo "::warning::rolled back: 100% of traffic is on $STABLE again"
+          { echo "### Rolled back"; echo "Traffic is back on \`$STABLE\`."; } >> "$GITHUB_STEP_SUMMARY"

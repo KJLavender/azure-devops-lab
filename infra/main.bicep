@@ -33,11 +33,8 @@ param deployApim bool = false
 @description('APIM 要求填的管理者信箱')
 param apimPublisherEmail string = 'admin@example.com'
 
-@description('告警要寄給誰；空白就不建告警')
+@description('告警要寄給誰；空白就不寄信（告警還是會建，在 Azure Monitor 看得到）')
 param alertEmail string = ''
-
-@description('5 分鐘內失敗請求超過幾次就告警')
-param alertFailedRequestThreshold int = 5
 
 @description('退版練習用：true 會讓 /health 故意失敗')
 param forceHealthFail bool = false
@@ -50,6 +47,22 @@ param existingContainerAppsEnvironmentLocation string = ''
 
 @description('SQL 放在哪個區域；免費方案不是每個區域都有，必要時可以改')
 param sqlLocation string = location
+
+@description('Canary：目前正在服務的 API revision（CD 會查好傳進來）')
+param canaryStableRevision string = ''
+
+@description('Canary：新版本先拿多少百分比的流量；0 = 新版拿 100%')
+param canaryPercent int = 0
+
+@description('告警也送到這個 webhook（例如 Teams 頻道或值班系統）；空白就不送')
+@secure()
+param alertWebhookUrl string = ''
+
+@description('API 可用率的目標（SLO），例如 99.5 代表每月最多 0.5% 的請求可以失敗')
+param availabilitySlo string = '99.5'
+
+@description('API 回應時間的目標：p95 低於這個毫秒數')
+param latencySloMs int = 500
 
 var suffix = take(uniqueString(resourceGroup().id), 6)
 var namePrefix = 'incident-${environmentName}'
@@ -64,8 +77,6 @@ module monitoring 'modules/monitoring.bicep' = {
     location: location
     namePrefix: namePrefix
     tags: tags
-    alertEmail: alertEmail
-    failedRequestThreshold: alertFailedRequestThreshold
   }
 }
 
@@ -189,6 +200,23 @@ module apps 'modules/containerapps.bicep' = if (deployApps) {
     sqlServerFqdn: sql.outputs.serverFqdn
     apiDatabaseName: sql.outputs.databaseNames[0]
     notifierDatabaseName: sql.outputs.databaseNames[1]
+    canaryStableRevision: canaryStableRevision
+    canaryPercent: canaryPercent
+  }
+}
+
+module alerts 'modules/alerts.bicep' = {
+  name: 'alerts'
+  params: {
+    location: location
+    namePrefix: namePrefix
+    tags: tags
+    logAnalyticsWorkspaceName: monitoring.outputs.logAnalyticsWorkspaceName
+    serviceBusNamespaceName: messaging.outputs.namespaceName
+    alertEmail: alertEmail
+    alertWebhookUrl: alertWebhookUrl
+    availabilitySlo: availabilitySlo
+    latencySloMs: latencySloMs
   }
 }
 

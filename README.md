@@ -153,17 +153,20 @@ The outbox can send an event twice: it might crash after sending and before mark
 restore → build → test → start the API and run the smoke test → build both images → check the container runs as non-root and `/health` answers → scan the images for known vulnerabilities → deploy both images to a throwaway Kubernetes cluster and run the smoke test there (see below). On `main` the images are also pushed to GitHub Container Registry (GHCR), tagged with the commit SHA.
 
 **CD** (`cd.yml` + `deploy.yml`), after CI passes on `main`:
-check both images were signed by this repo's CI → log in to Azure with OIDC → `what-if` (show what will change) → deploy the apps → wait until the new revision is ready, `/health` is OK and the running version is the new commit → smoke test → check the Notifier got the events → deploy APIM. `dev` deploys automatically. `prod` waits for a person to approve it in GitHub Environments.
+check both images were signed by this repo's CI → log in to Azure with OIDC → `what-if` (show what will change) → infrastructure → database migrations → the new version as a canary → checks → promote to 100% and deploy APIM. `dev` deploys automatically. `prod` waits for a person to approve it in GitHub Environments. The full order is under "Deploy to Azure".
 
 APIM goes last on purpose: it imports the API's OpenAPI document, so it must only run once the new version is really serving.
 
 **OIDC** means GitHub gives the workflow a short-lived token, and Azure trusts tokens from this repo's `dev` or `prod` Environment only. The repo stores IDs and no password, so there is nothing to rotate or leak.
 
-**Rollback**, two ways:
-1. `scripts/rollback-revision.sh dev`: switch traffic back to the previous Container Apps revision. No rebuild.
-2. `git revert` the bad commit and let CD deploy again.
+**Canary release.** A new API version doesn't get all traffic at once. CD notes which revision is serving now, deploys the new one with 10% of the traffic, and checks the new revision through its own URL: ready, right version, `/health/ready`, smoke test. Then it sends some traffic through the main URL and reads the new revision's 5xx rate from Application Insights. Above 5%, the canary fails. If everything passes, CD deploys again with the canary off, and the new version gets 100%.
 
-To practice, run CD manually with `force_health_fail = true`. That deploys a version whose `/health` returns 503, and the workflow should fail at the readiness check.
+**Rollback**, three ways:
+1. Automatic: if any CD step fails after the canary went out, CD moves all traffic back to the previous revision and deactivates the new one.
+2. `scripts/rollback-revision.sh dev`: switch traffic back to the previous Container Apps revision by hand. No rebuild.
+3. `git revert` the bad commit and let CD deploy again.
+
+To practice, run CD manually with `force_health_fail = true`. That deploys a version whose `/health` returns 503. The workflow should fail at the readiness check and move the traffic back.
 
 ## Security checks
 
@@ -243,8 +246,18 @@ Steps:
 
 1. Infrastructure, with the API still on the old version: Azure SQL, one user-assigned managed identity per service plus one for migrations, their role assignments, Service Bus, monitoring, and the two migration jobs.
 2. The migration jobs: Container Apps Jobs running `migrate` with each service's own image. Their identity is the SQL Entra admin. Each updates its service's tables and makes that service's identity a database user with read and write rights only.
-3. The new API and Notifier, then the checks (new revision ready, right version, smoke test, Notifier got events).
-4. APIM.
+3. The new API as a canary with 10% of the traffic, and the new Notifier. Then the checks: new revision ready, right version, smoke test, canary error rate, Notifier got events.
+4. Promote the API to 100%, and deploy APIM.
+
+**Alerts are based on SLOs.** An SLO (service level objective) is the target the service promises, for example "99.5% of requests succeed this month". The 0.5% that may fail is the error budget. Alerts watch how fast the budget is being used (burn rate), not a fixed number of errors:
+
+- Fast burn: in the last hour, the error rate was over 14.4 times the budget. At that pace the month's budget is gone in about two days, so act now.
+- Slow burn: over the last 6 hours, it was over 6 times the budget. Look at it during working hours.
+- p95 latency over 500 ms for 15 minutes.
+- A message landed in a Service Bus dead-letter queue.
+- The outbox keeps failing to send, so events are stuck in the database.
+
+Only real API requests count, not health checks. 4xx responses (for example 409 for the wrong status order) are the caller's mistake and don't count. dev's target is 99.5%, prod's is 99.9%. Alerts go to `alertEmail` and/or `alertWebhookUrl` (a Teams channel or an on-call system). Without either, they still show up in Azure Monitor.
 
 **No secrets at all.** SQL accepts Microsoft Entra sign-in only. Each service signs in with its own managed identity, and the connection string has no password. Application Insights has key-based ingestion turned off, so the services send telemetry with their identities too. The Container Apps hold no secrets.
 
@@ -273,7 +286,7 @@ Regions: dev goes to `eastasia` and prod to `southeastasia` (set `DEV_LOCATION` 
 | Rollback 2: `git revert` | 9 min 46 s from starting the revert to dev serving the fixed version: revert PR CI ≈ 1.5 min, waiting for `main` CI ≈ 1.5 min, CD ≈ 6.5 min |
 | A bad infra change | A wrong health probe path passed CI (tests don't cover Bicep), but CD stopped at dev because the new revision never became ready. prod was not touched and users kept getting the previous version |
 | Monitoring | `errors-per-hour.kql` and `trace-one-incident.kql` return data. One trace covered API request → Event Hub send → Notifier processing → checkpoint (before the outbox and Service Bus) |
-| Failure alert email | Not set up (`alertEmail` is empty) |
+| Alerts | SLO burn-rate, latency, dead-letter and outbox alerts are created. No email or webhook is set, so they only show in Azure Monitor |
 
 ## What the first real deploy taught us
 
