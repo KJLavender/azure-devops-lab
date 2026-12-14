@@ -1,0 +1,30 @@
+# Dependabot：每週檢查套件、GitHub Actions 和 base image 有沒有新版。
+# 有漏洞的套件會另外馬上開 PR（repo 設定裡的 Dependabot security updates）。
+version: 2
+updates:
+  - package-ecosystem: nuget
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      # 同一週的小改版合成一個 PR，避免一次冒出十幾個
+      nuget-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directories:
+      - "/src/Incidents.Api"
+      - "/src/Incidents.Notifier"
+    schedule:
+      interval: weekly
+    groups:
+      dotnet-images:
+        patterns: ["*"]

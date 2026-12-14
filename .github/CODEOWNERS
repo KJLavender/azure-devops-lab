@@ -1,0 +1,6 @@
+# 改到這些路徑的 PR，會自動請下面的人 review。
+# 團隊使用時，infra 和 workflow 會指定平台組，應用程式碼指定開發組。
+*                     @KJLavender
+/infra/               @KJLavender
+/.github/workflows/   @KJLavender
+/k8s/                 @KJLavender

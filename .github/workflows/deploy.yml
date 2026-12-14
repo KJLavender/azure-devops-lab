@@ -19,6 +19,7 @@ on:
 permissions:
   id-token: write   # OIDC：跟 GitHub 要一張短期 token 去換 Azure 的登入
   contents: read
+  attestations: read   # 部署前驗 image 的簽章
 
 jobs:
   deploy:
@@ -26,25 +27,44 @@ jobs:
     runs-on: ubuntu-latest
     # prod 的 Environment 在 GitHub 設定「Required reviewers」，跑到這裡會停下來等人按同意
     environment: ${{ inputs.environment }}
+    # 輸入值和步驟輸出一律先放進環境變數，run 裡只用 "$VAR"，不直接寫 ${{ }}。
+    # 直接寫的話，值會被原樣貼進 shell 指令，有人在輸入裡塞指令就會被執行（CodeQL 抓到的問題）。
     env:
+      ENVIRONMENT: ${{ inputs.environment }}
+      IMAGE_TAG: ${{ inputs.image_tag }}
+      FORCE_HEALTH_FAIL: ${{ inputs.force_health_fail }}
       RG: rg-incident-${{ inputs.environment }}
       # dev、prod 放不同區域：免費試用的訂用帳戶，每個區域只能有 1 個 Container Apps 環境
       LOCATION: ${{ inputs.environment == 'prod' && (vars.AZURE_LOCATION_PROD || 'southeastasia') || (vars.AZURE_LOCATION || 'eastasia') }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.image_tag }}
 
-      - name: Image names
+      - name: Check inputs and set image names
         id: img
         run: |
+          # image_tag 一定要是 commit SHA，環境只能是 dev 或 prod
+          [[ "$IMAGE_TAG" =~ ^[0-9a-f]{7,40}$ ]] || { echo "::error::image_tag must be a commit SHA"; exit 1; }
+          [[ "$ENVIRONMENT" =~ ^(dev|prod)$ ]] || { echo "::error::environment must be dev or prod"; exit 1; }
           owner="${GITHUB_REPOSITORY_OWNER,,}"
-          echo "api=ghcr.io/$owner/incident-api:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
-          echo "notifier=ghcr.io/$owner/incident-notifier:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
+          echo "api=ghcr.io/$owner/incident-api:$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+          echo "notifier=ghcr.io/$owner/incident-notifier:$IMAGE_TAG" >> "$GITHUB_OUTPUT"
+
+      # 只部署這個 repo 的 CI 簽過章的 image：別人推到 GHCR 的、或在本機 build 的都會被擋下來
+      - name: Verify image signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          API_IMAGE: ${{ steps.img.outputs.api }}
+          NOTIFIER_IMAGE: ${{ steps.img.outputs.notifier }}
+        run: |
+          for image in "$API_IMAGE" "$NOTIFIER_IMAGE"; do
+            gh attestation verify "oci://$image" --repo "$GITHUB_REPOSITORY"               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml"
+          done
 
       # 只有 client ID / tenant ID / subscription ID，沒有任何密碼
       - name: Azure login (OIDC)
-        uses: azure/login@v3
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -65,25 +85,36 @@ jobs:
           echo "params=existingContainerAppsEnvironmentId=$id existingContainerAppsEnvironmentLocation=$loc" >> "$GITHUB_OUTPUT"
 
       - name: What-if (preview changes)
+        env:
+          API_IMAGE: ${{ steps.img.outputs.api }}
+          NOTIFIER_IMAGE: ${{ steps.img.outputs.notifier }}
+          SHARED_ENV_PARAMS: ${{ steps.sharedenv.outputs.params }}
         run: |
+          # SHARED_ENV_PARAMS 是空的或「a=b c=d」，故意不加引號讓它拆成多個參數
+          # shellcheck disable=SC2086
           az deployment group what-if -g "$RG" \
-            -f infra/main.bicep -p infra/main.${{ inputs.environment }}.bicepparam \
-            -p apiImage=${{ steps.img.outputs.api }} notifierImage=${{ steps.img.outputs.notifier }} \
-               appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }} \
-                ${{ steps.sharedenv.outputs.params }} \
+            -f infra/main.bicep -p "infra/main.$ENVIRONMENT.bicepparam" \
+            -p apiImage="$API_IMAGE" notifierImage="$NOTIFIER_IMAGE" \
+               appVersion="$IMAGE_TAG" forceHealthFail="$FORCE_HEALTH_FAIL" \
+               $SHARED_ENV_PARAMS \
             --result-format ResourceIdOnly | tee whatif.txt
-          { echo '### What-if (${{ inputs.environment }})'; echo '```'; cat whatif.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### What-if ($ENVIRONMENT)"; echo '```'; cat whatif.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       # 第一段：先部署服務，APIM 先不動（deployApim=false）。
       # APIM 會從 API 抓 OpenAPI 文件，要等新版本真的上線、驗證過再部署它，不然會抓到舊版。
       - name: Deploy Bicep (apps)
         id: deploy
+        env:
+          API_IMAGE: ${{ steps.img.outputs.api }}
+          NOTIFIER_IMAGE: ${{ steps.img.outputs.notifier }}
+          SHARED_ENV_PARAMS: ${{ steps.sharedenv.outputs.params }}
         run: |
-          az deployment group create -g "$RG" -n "cd-${{ github.run_id }}-apps" \
-            -f infra/main.bicep -p infra/main.${{ inputs.environment }}.bicepparam \
-            -p apiImage=${{ steps.img.outputs.api }} notifierImage=${{ steps.img.outputs.notifier }} \
-               appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }} \
-               ${{ steps.sharedenv.outputs.params }} deployApim=false \
+          # shellcheck disable=SC2086
+          az deployment group create -g "$RG" -n "cd-$GITHUB_RUN_ID-apps" \
+            -f infra/main.bicep -p "infra/main.$ENVIRONMENT.bicepparam" \
+            -p apiImage="$API_IMAGE" notifierImage="$NOTIFIER_IMAGE" \
+               appVersion="$IMAGE_TAG" forceHealthFail="$FORCE_HEALTH_FAIL" \
+               $SHARED_ENV_PARAMS deployApim=false \
             --query properties.outputs -o json > outputs.json
           echo "api_url=$(jq -r .apiUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
           echo "notifier_url=$(jq -r .notifierUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
@@ -92,6 +123,7 @@ jobs:
       - name: Wait for /health and check version
         env:
           API: ${{ steps.deploy.outputs.api_url }}
+          APP: ${{ steps.deploy.outputs.api_app }}
         run: |
           # 部署完成後，Container Apps 要等新 revision 準備好才把流量切過去，
           # 中間一小段時間打到的還是舊版。dev 縮到 0 時，第一次請求也要等容器開起來。
@@ -100,8 +132,8 @@ jobs:
           #      網址看起來一切正常，退版練習時就是這樣被騙過的）
           #   2. 網址回的版本號是這次的 commit
           #   3. /health 正常
-          expected="${{ inputs.image_tag }}"
-          app="${{ steps.deploy.outputs.api_app }}"
+          expected="$IMAGE_TAG"
+          app="$APP"
           for i in $(seq 1 30); do
             latest=$(az containerapp show -g "$RG" -n "$app" --query properties.latestRevisionName -o tsv)
             ready=$(az containerapp show -g "$RG" -n "$app" --query properties.latestReadyRevisionName -o tsv)
@@ -115,7 +147,9 @@ jobs:
           exit 1
 
       - name: Smoke test
-        run: bash scripts/smoke-test.sh "${{ steps.deploy.outputs.api_url }}"
+        env:
+          API: ${{ steps.deploy.outputs.api_url }}
+        run: bash scripts/smoke-test.sh "$API"
 
       - name: Check Notifier received the events
         env:
@@ -133,21 +167,30 @@ jobs:
       # 服務的設定沒變，所以不會多出新的 revision。
       - name: Deploy Bicep (API gateway)
         id: gateway
+        env:
+          API_IMAGE: ${{ steps.img.outputs.api }}
+          NOTIFIER_IMAGE: ${{ steps.img.outputs.notifier }}
+          SHARED_ENV_PARAMS: ${{ steps.sharedenv.outputs.params }}
         run: |
-          az deployment group create -g "$RG" -n "cd-${{ github.run_id }}" \
-            -f infra/main.bicep -p infra/main.${{ inputs.environment }}.bicepparam \
-            -p apiImage=${{ steps.img.outputs.api }} notifierImage=${{ steps.img.outputs.notifier }} \
-               appVersion=${{ inputs.image_tag }} forceHealthFail=${{ inputs.force_health_fail }} \
-               ${{ steps.sharedenv.outputs.params }} \
+          # shellcheck disable=SC2086
+          az deployment group create -g "$RG" -n "cd-$GITHUB_RUN_ID" \
+            -f infra/main.bicep -p "infra/main.$ENVIRONMENT.bicepparam" \
+            -p apiImage="$API_IMAGE" notifierImage="$NOTIFIER_IMAGE" \
+               appVersion="$IMAGE_TAG" forceHealthFail="$FORCE_HEALTH_FAIL" \
+               $SHARED_ENV_PARAMS \
             --query properties.outputs -o json > outputs.json
           echo "apim_url=$(jq -r .apimGatewayUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
 
       - name: Summary
+        env:
+          API: ${{ steps.deploy.outputs.api_url }}
+          NOTIFIER: ${{ steps.deploy.outputs.notifier_url }}
+          APIM: ${{ steps.gateway.outputs.apim_url }}
         run: |
           {
-            echo "### Deployed ${{ inputs.environment }}"
-            echo "- version: \`${{ inputs.image_tag }}\`"
-            echo "- API: ${{ steps.deploy.outputs.api_url }}"
-            echo "- Notifier: ${{ steps.deploy.outputs.notifier_url }}"
-            echo "- APIM: ${{ steps.gateway.outputs.apim_url }}"
+            echo "### Deployed $ENVIRONMENT"
+            echo "- version: \`$IMAGE_TAG\`"
+            echo "- API: $API"
+            echo "- Notifier: $NOTIFIER"
+            echo "- APIM: $APIM"
           } >> "$GITHUB_STEP_SUMMARY"
