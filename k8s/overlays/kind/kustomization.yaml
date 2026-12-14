@@ -20,6 +20,14 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/imagePullPolicy
         value: Never
+  # kind 裡沒有 Entra ID，關掉登入（正式叢集要設定 Auth__TenantId 和 Auth__Audience）
+  - target:
+      kind: Deployment
+      name: incident-api
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value: { name: Auth__Enabled, value: "false" }
   - target:
       kind: Job
     patch: |-

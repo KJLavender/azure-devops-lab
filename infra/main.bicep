@@ -48,6 +48,9 @@ param existingContainerAppsEnvironmentLocation string = ''
 @description('SQL 放在哪個區域；免費方案不是每個區域都有，必要時可以改')
 param sqlLocation string = location
 
+@description('API 的 Application ID URI（api://<client-id>），由平台腳本建立，token 的 aud 要是它')
+param apiAudience string = ''
+
 @description('Canary：目前正在服務的 API revision（CD 會查好傳進來）')
 param canaryStableRevision string = ''
 
@@ -202,6 +205,7 @@ module apps 'modules/containerapps.bicep' = if (deployApps) {
     notifierDatabaseName: sql.outputs.databaseNames[1]
     canaryStableRevision: canaryStableRevision
     canaryPercent: canaryPercent
+    apiAudience: apiAudience
   }
 }
 

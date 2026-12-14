@@ -45,14 +45,19 @@ public sealed class SqlIncidentRepository(IncidentDbContext db, TimeProvider clo
     public Task<IdempotencyRecord?> FindIdempotencyKeyAsync(string key, CancellationToken ct) =>
         db.IdempotencyKeys.AsNoTracking().FirstOrDefaultAsync(k => k.Key == key, ct);
 
+    public async Task<IReadOnlyList<IncidentHistoryEntry>> HistoryAsync(Guid id, CancellationToken ct) =>
+        await db.History.AsNoTracking().Where(h => h.IncidentId == id)
+            .OrderBy(h => h.OccurredAt).ThenBy(h => EF.Property<long>(h, "Id")).ToListAsync(ct);
+
     /// <summary>
-    /// Incident 的修改和它產生的事件，用同一次 SaveChanges 存（= 同一個 transaction）：
+    /// Incident 的修改、它產生的事件（outbox）和稽核紀錄，用同一次 SaveChanges 存（= 同一個 transaction）：
     /// 要嘛都存進去，要嘛都沒存。事件之後由 OutboxDispatcher 送出。
     /// </summary>
     private async Task SaveWithOutboxAsync(Incident incident, CancellationToken ct)
     {
         var now = clock.GetUtcNow();
         db.Outbox.AddRange(incident.PendingEvents.Select(e => OutboxMessage.From(e, now)));
+        db.History.AddRange(incident.PendingEvents.Select(IncidentHistoryEntry.From));
         await db.SaveChangesAsync(ct);
         incident.ClearPendingEvents();
         signal.Notify();

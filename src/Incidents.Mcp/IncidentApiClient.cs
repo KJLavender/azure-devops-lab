@@ -14,7 +14,8 @@ public sealed record Incident(
     string? AssignedTo,
     string? Resolution,
     DateTimeOffset CreatedAt,
-    DateTimeOffset UpdatedAt);
+    DateTimeOffset UpdatedAt,
+    string? ReportedBy = null);
 
 /// <summary>
 /// 呼叫 Incident API。可以直接打 API，也可以打 APIM（網址帶路徑前綴，例如 .../incidents-api）。
@@ -37,22 +38,27 @@ public sealed class IncidentApiClient(HttpClient http)
         http.BaseAddress = new Uri(url);
         if (!string.IsNullOrWhiteSpace(subscriptionKey))
             http.DefaultRequestHeaders.Add("Ocp-Apim-Subscription-Key", subscriptionKey.Trim());
+        // 本機 Demo 沒有登入時，API 用這個 header 記錄「誰做的」，稽核紀錄裡會看到是 AI 改的。
+        // 正式環境看的是 token 裡的身分，這個 header 會被忽略
+        http.DefaultRequestHeaders.Add("X-Demo-User", Uri.EscapeDataString(DemoActor));
     }
 
+    public const string DemoActor = "AI 助手（MCP）";
+
     public Task<List<Incident>> ListAsync(CancellationToken ct) =>
-        SendAsync<List<Incident>>(HttpMethod.Get, "incidents", null, ct);
+        SendAsync<List<Incident>>(HttpMethod.Get, "v1/incidents", null, ct);
 
     public Task<Incident> GetAsync(Guid id, CancellationToken ct) =>
-        SendAsync<Incident>(HttpMethod.Get, $"incidents/{id}", null, ct);
+        SendAsync<Incident>(HttpMethod.Get, $"v1/incidents/{id}", null, ct);
 
     public Task<Incident> ReportAsync(string title, string? description, CancellationToken ct) =>
-        SendAsync<Incident>(HttpMethod.Post, "incidents", new { title, description }, ct);
+        SendAsync<Incident>(HttpMethod.Post, "v1/incidents", new { title, description }, ct);
 
     public Task<Incident> AssignAsync(Guid id, string assignee, CancellationToken ct) =>
-        SendAsync<Incident>(HttpMethod.Post, $"incidents/{id}/assign", new { assignee }, ct);
+        SendAsync<Incident>(HttpMethod.Post, $"v1/incidents/{id}/assign", new { assignee }, ct);
 
     public Task<Incident> ResolveAsync(Guid id, string resolution, CancellationToken ct) =>
-        SendAsync<Incident>(HttpMethod.Post, $"incidents/{id}/resolve", new { resolution }, ct);
+        SendAsync<Incident>(HttpMethod.Post, $"v1/incidents/{id}/resolve", new { resolution }, ct);
 
     private async Task<T> SendAsync<T>(HttpMethod method, string path, object? body, CancellationToken ct)
     {
@@ -87,7 +93,8 @@ public sealed class IncidentApiClient(HttpClient http)
             HttpStatusCode.BadRequest => $"輸入資料不正確：{detail}",
             HttpStatusCode.NotFound => $"找不到這筆異常：{detail}",
             HttpStatusCode.Conflict => $"狀態順序不對：{detail} 要結案的話，請先用 assign_incident 指派處理人。",
-            HttpStatusCode.Unauthorized => "API 拒絕存取（401），請確認 APIM_SUBSCRIPTION_KEY 是否正確。",
+            HttpStatusCode.Unauthorized => "API 拒絕存取（401）：還沒登入，或金鑰不對。請確認 APIM_SUBSCRIPTION_KEY，以及 INCIDENT_API_SCOPE 和 az login。",
+            HttpStatusCode.Forbidden => "沒有權限（403）：登入的帳號沒有這個動作需要的角色（查看要 Incidents.Read，回報要 Incidents.Report，指派和結案要 Incidents.Resolve），請找管理員指派。",
             HttpStatusCode.TooManyRequests => RetryAfter(response) is { } s
                 ? $"呼叫太頻繁（429），請等 {s} 秒後再試。"
                 : "呼叫太頻繁（429），請稍後再試。",

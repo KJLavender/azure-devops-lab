@@ -293,9 +293,15 @@
   async function call(method, path, body, via, extraHeaders) {
     busy++;
     try {
+      // X-Demo-User：本機 Demo 沒有登入，用這個 header 告訴 API「誰做的」，會記進稽核紀錄。
+      // 中文不能直接放 header，先編碼（API 那邊會解回來）；正式環境是看登入的身分，這個 header 會被忽略
       const res = await fetch(path, {
         method,
-        headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...(extraHeaders || {}) },
+        headers: {
+          ...(body ? { "Content-Type": "application/json" } : {}),
+          "X-Demo-User": encodeURIComponent(via && via.startsWith("設備監控") ? via : "值班工程師"),
+          ...(extraHeaders || {})
+        },
         body: body ? JSON.stringify(body) : undefined
       });
       const text = await res.text();
@@ -399,7 +405,7 @@
         description: `${AUTO_PREFIX}：溫度 ${t}°C，超過門檻 ${THRESHOLD}°C`
       };
     }
-    const created = await call("POST", "/incidents", m.report, "設備監控 " + m.id,
+    const created = await call("POST", "/v1/incidents", m.report, "設備監控 " + m.id,
       { "Idempotency-Key": m.reportKey });
     if (created) { m.incidentId = created.id; m.reportKey = null; m.report = null; }
     m.reporting = false;
@@ -448,7 +454,7 @@
   async function refresh(fromThisPage = false) {
     let list;
     try {
-      const res = await fetch("/incidents");
+      const res = await fetch("/v1/incidents");
       if (!res.ok) return;
       list = await res.json();
     } catch { return; }
@@ -503,7 +509,7 @@
     const tags =
       (i.description.startsWith(AUTO_PREFIX) ? `<span class="tag auto">設備監控</span>` : "") +
       (externalIds.has(i.id) ? `<span class="tag ext">外部</span>` : "");
-    let meta = `建立 ${hhmmss(i.createdAt)}`;
+    let meta = `建立 ${hhmmss(i.createdAt)}` + (i.reportedBy ? ` ・ 回報 ${esc(i.reportedBy)}` : "");
     if (i.assignedTo) meta += ` ・ 處理人 <b>${esc(i.assignedTo)}</b>`;
     if (i.resolution) meta += `<br>處理結果 <b>${esc(i.resolution)}</b>`;
 
@@ -540,7 +546,7 @@
     e.preventDefault();
     const title = $("#title").value.trim();
     const description = $("#desc").value.trim();
-    const created = await call("POST", "/incidents", { title, description: description || null }, "人工回報");
+    const created = await call("POST", "/v1/incidents", { title, description: description || null }, "人工回報");
     if (created) { $("#title").value = ""; $("#desc").value = ""; }
     $("#title").focus();
   });
@@ -560,7 +566,7 @@
       document.activeElement?.blur();
       await refresh(true);
     } else if (act === "skip") {
-      await call("POST", `/incidents/${id}/resolve`, { resolution: "直接結案" });
+      await call("POST", `/v1/incidents/${id}/resolve`, { resolution: "直接結案" });
     }
   });
 
@@ -573,7 +579,7 @@
     const act = form.dataset.act;
     document.activeElement?.blur();
     const body = act === "assign" ? { assignee: value } : { resolution: value };
-    const ok = await call("POST", `/incidents/${id}/${act}`, body);
+    const ok = await call("POST", `/v1/incidents/${id}/${act}`, body);
     if (ok) openForm.delete(id);
     await refresh(true);
   });

@@ -7,12 +7,13 @@ public enum IncidentStatus
     Resolved
 }
 
-/// <summary>狀態改變時產生的領域事件。From 為 null 代表剛建立。</summary>
+/// <summary>狀態改變時產生的領域事件。From 為 null 代表剛建立。ChangedBy 是誰做的（稽核用）。</summary>
 public sealed record IncidentStatusChanged(
     Guid IncidentId,
     IncidentStatus? From,
     IncidentStatus To,
-    DateTimeOffset OccurredAt);
+    DateTimeOffset OccurredAt,
+    string ChangedBy);
 
 /// <summary>輸入不符合規則時丟出，例如標題是空的。</summary>
 public class DomainException(string message) : Exception(message);

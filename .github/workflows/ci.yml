@@ -48,6 +48,8 @@ jobs:
       - name: Smoke test against SQL Server (and check the data survives a restart)
         run: |
           export ConnectionStrings__Incidents="Server=127.0.0.1,1433;Database=incidents;User Id=sa;Password=$(cat "$RUNNER_TEMP/sql-password");TrustServerCertificate=True"
+          # 這裡只驗資料庫和流程，不驗登入（登入的規則由 API 的測試和 Azure 上的 smoke test 驗）
+          export Auth__Enabled=false
           dll=src/Incidents.Api/bin/Release/net10.0/Incidents.Api.dll
           start_api() {
             dotnet "$dll" --urls http://localhost:5080 > "$RUNNER_TEMP/api.log" 2>&1 &
@@ -133,7 +135,7 @@ jobs:
           case "$user" in ""|0|root|0:*|root:*) echo "::error::container runs as root"; exit 1 ;; esac
 
           # 這裡只確認 image 本身能跑，所以用記憶體存資料（不設定的話正式環境模式會拒絕啟動）
-          docker run -d --name app -e Database__InMemory=true -p 8080:8080 "$IMAGE"
+          docker run -d --name app -e Database__InMemory=true -e Auth__Enabled=false -p 8080:8080 "$IMAGE"
           for i in $(seq 1 30); do curl -sf http://localhost:8080/health && break; sleep 1; done
           curl -sf http://localhost:8080/health
           curl -s http://localhost:8080/

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using Incidents.Application;
+using Incidents.Api;
 using Incidents.Contracts;
 using Incidents.Infrastructure.Outbox;
 using Microsoft.AspNetCore.Hosting;
@@ -48,7 +49,7 @@ public class IncidentApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
 
     private async Task<IncidentDto> ReportAsync(string title = "機台 A3 溫度過高")
     {
-        var res = await _client.PostAsJsonAsync("/incidents", new { title, description = "超過 90 度" });
+        var res = await _client.PostAsJsonAsync("/v1/incidents", new { title, description = "超過 90 度" });
         Assert.Equal(HttpStatusCode.Created, res.StatusCode);
         return (await res.Content.ReadFromJsonAsync<IncidentDto>())!;
     }
@@ -80,17 +81,17 @@ public class IncidentApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var created = await ReportAsync();
         Assert.Equal("Open", created.Status);
 
-        var assigned = await _client.PostAsJsonAsync($"/incidents/{created.Id}/assign", new { assignee = "Alice" });
+        var assigned = await _client.PostAsJsonAsync($"/v1/incidents/{created.Id}/assign", new { assignee = "Alice" });
         Assert.Equal(HttpStatusCode.OK, assigned.StatusCode);
         Assert.Equal("Assigned", (await assigned.Content.ReadFromJsonAsync<IncidentDto>())!.Status);
 
-        var resolved = await _client.PostAsJsonAsync($"/incidents/{created.Id}/resolve", new { resolution = "更換風扇" });
+        var resolved = await _client.PostAsJsonAsync($"/v1/incidents/{created.Id}/resolve", new { resolution = "更換風扇" });
         Assert.Equal(HttpStatusCode.OK, resolved.StatusCode);
         var dto = (await resolved.Content.ReadFromJsonAsync<IncidentDto>())!;
         Assert.Equal("Resolved", dto.Status);
         Assert.Equal("更換風扇", dto.Resolution);
 
-        var fetched = await _client.GetFromJsonAsync<IncidentDto>($"/incidents/{created.Id}");
+        var fetched = await _client.GetFromJsonAsync<IncidentDto>($"/v1/incidents/{created.Id}");
         Assert.Equal("Resolved", fetched!.Status);
     }
 
@@ -98,8 +99,8 @@ public class IncidentApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
     public async Task Every_status_change_publishes_an_event()
     {
         var created = await ReportAsync();
-        await _client.PostAsJsonAsync($"/incidents/{created.Id}/assign", new { assignee = "Alice" });
-        await _client.PostAsJsonAsync($"/incidents/{created.Id}/resolve", new { resolution = "ok" });
+        await _client.PostAsJsonAsync($"/v1/incidents/{created.Id}/assign", new { assignee = "Alice" });
+        await _client.PostAsJsonAsync($"/v1/incidents/{created.Id}/resolve", new { resolution = "ok" });
 
         // 事件先寫進 outbox，再由背景程式送出，所以等一下
         var mine = factory.Publisher.For(created.Id);
@@ -128,7 +129,7 @@ public class IncidentApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
         var a = await first.Content.ReadFromJsonAsync<IncidentDto>();
         var b = await retry.Content.ReadFromJsonAsync<IncidentDto>();
         Assert.Equal(a!.Id, b!.Id);
-        var all = await _client.GetFromJsonAsync<List<IncidentDto>>("/incidents");
+        var all = await _client.GetFromJsonAsync<List<IncidentDto>>("/v1/incidents");
         Assert.Single(all!, i => i.Id == a.Id);
     }
 
@@ -153,7 +154,7 @@ public class IncidentApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
 
     private Task<HttpResponseMessage> PostWithKeyAsync(string key, object body)
     {
-        var req = new HttpRequestMessage(HttpMethod.Post, "/incidents") { Content = JsonContent.Create(body) };
+        var req = new HttpRequestMessage(HttpMethod.Post, "/v1/incidents") { Content = JsonContent.Create(body) };
         req.Headers.Add("Idempotency-Key", key);
         return _client.SendAsync(req);
     }
@@ -163,16 +164,16 @@ public class IncidentApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
     {
         var created = await ReportAsync();
 
-        var res = await _client.PostAsJsonAsync($"/incidents/{created.Id}/resolve", new { resolution = "直接結案" });
+        var res = await _client.PostAsJsonAsync($"/v1/incidents/{created.Id}/resolve", new { resolution = "直接結案" });
 
         Assert.Equal(HttpStatusCode.Conflict, res.StatusCode);
-        Assert.Equal("Open", (await _client.GetFromJsonAsync<IncidentDto>($"/incidents/{created.Id}"))!.Status);
+        Assert.Equal("Open", (await _client.GetFromJsonAsync<IncidentDto>($"/v1/incidents/{created.Id}"))!.Status);
     }
 
     [Fact]
     public async Task Empty_title_returns_400()
     {
-        var res = await _client.PostAsJsonAsync("/incidents", new { title = "" });
+        var res = await _client.PostAsJsonAsync("/v1/incidents", new { title = "" });
 
         Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
     }
@@ -180,7 +181,7 @@ public class IncidentApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
     [Fact]
     public async Task Broken_json_returns_400_not_500()
     {
-        var res = await _client.PostAsync("/incidents",
+        var res = await _client.PostAsync("/v1/incidents",
             new StringContent("{\"title\": ", System.Text.Encoding.UTF8, "application/json"));
 
         Assert.Equal(HttpStatusCode.BadRequest, res.StatusCode);
@@ -197,7 +198,7 @@ public class IncidentApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
     [Fact]
     public async Task Unknown_id_returns_404()
     {
-        var res = await _client.PostAsJsonAsync($"/incidents/{Guid.NewGuid()}/assign", new { assignee = "Alice" });
+        var res = await _client.PostAsJsonAsync($"/v1/incidents/{Guid.NewGuid()}/assign", new { assignee = "Alice" });
 
         Assert.Equal(HttpStatusCode.NotFound, res.StatusCode);
     }
@@ -207,7 +208,8 @@ public class IncidentApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
     {
         var json = await _client.GetStringAsync("/openapi/v1.json");
 
-        Assert.Contains("/incidents/{id}/resolve", json);
+        Assert.Contains("/v1/incidents/{id}/resolve", json);
+        Assert.DoesNotContain("\"/incidents/{id}/resolve\"", json); // 舊路徑不出現在 OpenAPI
     }
 
     [Fact]
@@ -218,6 +220,55 @@ public class IncidentApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
 
         Assert.StartsWith("3.0", doc.RootElement.GetProperty("openapi").GetString());
         Assert.DoesNotContain("\"null\"", json); // 3.1 才有的 type: ["null", ...]
+    }
+
+    [Fact]
+    public async Task Every_change_is_in_the_history_with_who_made_it()
+    {
+        var created = await ReportAsync();
+        await SendAsUserAsync(HttpMethod.Post, $"/v1/incidents/{created.Id}/assign", "值班主管", new { assignee = "Alice" });
+        await SendAsUserAsync(HttpMethod.Post, $"/v1/incidents/{created.Id}/resolve", "alice@example.com", new { resolution = "更換風扇" });
+
+        var history = (await _client.GetFromJsonAsync<List<IncidentHistoryEntry>>($"/v1/incidents/{created.Id}/history"))!;
+
+        Assert.Equal(["Open", "Assigned", "Resolved"], history.Select(h => h.ToStatus));
+        Assert.Equal(["local-dev", "值班主管", "alice@example.com"], history.Select(h => h.ChangedBy));
+        Assert.Equal("local-dev", created.ReportedBy);
+    }
+
+    [Fact]
+    public async Task Someone_without_the_resolve_role_cannot_assign_or_resolve()
+    {
+        var created = await ReportAsync();
+
+        // 只能回報的帳號（例如設備監控系統）
+        var assign = await SendAsUserAsync(HttpMethod.Post, $"/v1/incidents/{created.Id}/assign", "設備監控", new { assignee = "Alice" }, Roles.Report);
+        var read = await SendAsUserAsync(HttpMethod.Get, "/v1/incidents", "設備監控", null, Roles.Report);
+        var reportAsReader = await SendAsUserAsync(HttpMethod.Post, "/v1/incidents", "主管", new { title = "只能看" }, Roles.Read);
+
+        Assert.Equal(HttpStatusCode.Forbidden, assign.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, read.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, reportAsReader.StatusCode);
+        Assert.Equal("Open", (await _client.GetFromJsonAsync<IncidentDto>($"/v1/incidents/{created.Id}"))!.Status);
+    }
+
+    [Fact]
+    public async Task The_old_path_still_works_but_says_it_is_deprecated()
+    {
+        var res = await _client.GetAsync("/incidents");
+
+        Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+        Assert.Equal("true", res.Headers.GetValues("Deprecation").Single());
+        Assert.Contains("/v1/incidents", res.Headers.GetValues("Link").Single());
+    }
+
+    private Task<HttpResponseMessage> SendAsUserAsync(HttpMethod method, string path, string user, object? body, string? roles = null)
+    {
+        var req = new HttpRequestMessage(method, path);
+        if (body is not null) req.Content = JsonContent.Create(body);
+        req.Headers.Add("X-Demo-User", Uri.EscapeDataString(user));
+        if (roles is not null) req.Headers.Add("X-Demo-Roles", roles);
+        return _client.SendAsync(req);
     }
 }
 
@@ -232,5 +283,38 @@ public class HealthForceFailTests
         var res = await factory.CreateClient().GetAsync("/health");
 
         Assert.Equal(HttpStatusCode.ServiceUnavailable, res.StatusCode);
+    }
+}
+
+/// <summary>正式環境沒設定身分驗證時，API 要拒絕啟動，而不是變成誰都能改。</summary>
+public class AuthConfigurationTests
+{
+    [Fact]
+    public void Production_without_auth_settings_refuses_to_start()
+    {
+        using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
+        {
+            b.UseEnvironment("Production");
+            b.UseSetting("Database:InMemory", "true");
+        });
+
+        var ex = Assert.ThrowsAny<Exception>(() => factory.CreateClient());
+        Assert.Contains("Auth__TenantId", ex.ToString());
+    }
+
+    [Fact]
+    public async Task With_Entra_settings_a_request_without_a_token_gets_401()
+    {
+        await using var factory = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
+        {
+            b.UseEnvironment("Production");
+            b.UseSetting("Database:InMemory", "true");
+            b.UseSetting("Auth:TenantId", "00000000-0000-0000-0000-000000000001");
+            b.UseSetting("Auth:Audience", "api://00000000-0000-0000-0000-000000000002");
+        });
+        var client = factory.CreateClient();
+
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.GetAsync("/v1/incidents")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health")).StatusCode); // 健康檢查不用登入
     }
 }

@@ -36,7 +36,7 @@ public sealed class OutboxMessage
     {
         var id = Guid.NewGuid();
         var message = new IncidentStatusChangedMessage(
-            id, e.IncidentId, e.From?.ToString(), e.To.ToString(), e.OccurredAt);
+            id, e.IncidentId, e.From?.ToString(), e.To.ToString(), e.OccurredAt, e.ChangedBy);
         return new OutboxMessage
         {
             Id = id,

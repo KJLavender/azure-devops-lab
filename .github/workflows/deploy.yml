@@ -32,6 +32,8 @@ jobs:
     env:
       ENVIRONMENT: ${{ inputs.environment }}
       IMAGE_TAG: ${{ inputs.image_tag }}
+      # API 的 Application ID URI（平台腳本存在 GitHub Environment 的 variable）
+      API_AUDIENCE: ${{ vars.API_AUDIENCE }}
       FORCE_HEALTH_FAIL: ${{ inputs.force_health_fail }}
       RG: rg-incident-${{ inputs.environment }}
     steps:
@@ -45,6 +47,7 @@ jobs:
           # image_tag 一定要是 commit SHA，環境只能是 dev 或 prod
           [[ "$IMAGE_TAG" =~ ^[0-9a-f]{7,40}$ ]] || { echo "::error::image_tag must be a commit SHA"; exit 1; }
           [[ "$ENVIRONMENT" =~ ^(dev|prod)$ ]] || { echo "::error::environment must be dev or prod"; exit 1; }
+          [[ "$API_AUDIENCE" =~ ^api:// ]] || { echo "::error::API_AUDIENCE is not set for $ENVIRONMENT. Run scripts/setup-azure-platform.sh"; exit 1; }
           owner="${GITHUB_REPOSITORY_OWNER,,}"
           echo "api=ghcr.io/$owner/incident-api:$IMAGE_TAG" >> "$GITHUB_OUTPUT"
           echo "notifier=ghcr.io/$owner/incident-notifier:$IMAGE_TAG" >> "$GITHUB_OUTPUT"
@@ -97,7 +100,7 @@ jobs:
           az deployment group what-if -g "$RG" \
             -f infra/main.bicep -p "infra/main.$ENVIRONMENT.bicepparam" \
             -p apiImage="$API_IMAGE" notifierImage="$NOTIFIER_IMAGE" \
-               appVersion="$IMAGE_TAG" forceHealthFail="$FORCE_HEALTH_FAIL" \
+               appVersion="$IMAGE_TAG" forceHealthFail="$FORCE_HEALTH_FAIL" apiAudience="$API_AUDIENCE" \
                $SHARED_ENV_PARAMS \
             --result-format ResourceIdOnly | tee whatif.txt
           { echo "### What-if ($ENVIRONMENT)"; echo '```'; cat whatif.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
@@ -112,7 +115,12 @@ jobs:
           SHARED_ENV_PARAMS: ${{ steps.sharedenv.outputs.params }}
         run: |
           # shellcheck disable=SC2086
-          az deployment group create -g "$RG" -n "cd-$GITHUB_RUN_ID-infra"             -f infra/main.bicep -p "infra/main.$ENVIRONMENT.bicepparam"             -p apiImage="$API_IMAGE" notifierImage="$NOTIFIER_IMAGE"                appVersion="$IMAGE_TAG" forceHealthFail="$FORCE_HEALTH_FAIL"                $SHARED_ENV_PARAMS deployApps=false deployApim=false             --query properties.outputs -o json > infra-outputs.json
+          az deployment group create -g "$RG" -n "cd-$GITHUB_RUN_ID-infra" \
+            -f infra/main.bicep -p "infra/main.$ENVIRONMENT.bicepparam" \
+            -p apiImage="$API_IMAGE" notifierImage="$NOTIFIER_IMAGE" \
+               appVersion="$IMAGE_TAG" forceHealthFail="$FORCE_HEALTH_FAIL" apiAudience="$API_AUDIENCE" \
+               $SHARED_ENV_PARAMS deployApps=false deployApim=false \
+            --query properties.outputs -o json > infra-outputs.json
           echo "jobs=$(jq -r '.migrationJobNames.value | join(" ")' infra-outputs.json)" >> "$GITHUB_OUTPUT"
 
       # 第二段：先更新資料表，再換新版程式。migration 要向下相容（先加欄位、之後才刪），
@@ -172,7 +180,7 @@ jobs:
             -f infra/main.bicep -p "infra/main.$ENVIRONMENT.bicepparam" \
             -p apiImage="$API_IMAGE" notifierImage="$NOTIFIER_IMAGE" \
                appVersion="$IMAGE_TAG" forceHealthFail="$FORCE_HEALTH_FAIL" \
-               canaryStableRevision="$STABLE" canaryPercent="$CANARY_PERCENT" \
+               canaryStableRevision="$STABLE" canaryPercent="$CANARY_PERCENT" apiAudience="$API_AUDIENCE" \
                $SHARED_ENV_PARAMS deployApim=false \
             --query properties.outputs -o json > outputs.json
           echo "api_url=$(jq -r .apiUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
@@ -207,10 +215,23 @@ jobs:
           echo "::error::after ~5 minutes: latest revision $latest is not ready (latest ready: ${ready:-none}), or version/health is wrong"
           exit 1
 
+      # API 要登入：部署身分被指派了 API 的角色（平台腳本做的），用它拿一張 token 來測
+      - name: Get a token for the API
+        id: token
+        run: |
+          token=$(az account get-access-token --scope "$API_AUDIENCE/.default" --query accessToken -o tsv)
+          echo "::add-mask::$token"
+          echo "value=$token" >> "$GITHUB_OUTPUT"
+
       - name: Smoke test (new revision)
         env:
           API: ${{ steps.canary.outputs.url }}
-        run: bash scripts/smoke-test.sh "$API"
+          SMOKE_TOKEN: ${{ steps.token.outputs.value }}
+        run: |
+          # 沒帶 token 一定要被擋
+          code=$(curl -s -o /dev/null -w "%{http_code}" "$API/v1/incidents")
+          [ "$code" = "401" ] || { echo "::error::expected 401 without a token, got $code"; exit 1; }
+          bash scripts/smoke-test.sh "$API"
 
       # 讓一些真的流量經過主網址（約 10% 會到新版），再到 Application Insights 看新版的錯誤率。
       # 5xx 超過 5% 就判定失敗，下面的退版步驟會把流量切回舊版。
@@ -220,8 +241,9 @@ jobs:
           API: ${{ steps.deploy.outputs.api_url }}
           REVISION: ${{ steps.canary.outputs.revision }}
           WORKSPACE: ${{ steps.deploy.outputs.workspace }}
+          TOKEN: ${{ steps.token.outputs.value }}
         run: |
-          for _ in $(seq 1 200); do curl -s -o /dev/null "$API/incidents"; done
+          for _ in $(seq 1 200); do curl -s -o /dev/null -H "Authorization: Bearer $TOKEN" "$API/v1/incidents"; done
           ws=$(az monitor log-analytics workspace show -g "$RG" -n "$WORKSPACE" --query customerId -o tsv)
           query="AppRequests | where TimeGenerated > ago(15m) and AppVersion in ('$REVISION', '$IMAGE_TAG') and Name !has 'health'
                  | summarize total = count(), failed = countif(toint(ResultCode) >= 500)"
@@ -268,7 +290,7 @@ jobs:
           az deployment group create -g "$RG" -n "cd-$GITHUB_RUN_ID" \
             -f infra/main.bicep -p "infra/main.$ENVIRONMENT.bicepparam" \
             -p apiImage="$API_IMAGE" notifierImage="$NOTIFIER_IMAGE" \
-               appVersion="$IMAGE_TAG" forceHealthFail="$FORCE_HEALTH_FAIL" \
+               appVersion="$IMAGE_TAG" forceHealthFail="$FORCE_HEALTH_FAIL" apiAudience="$API_AUDIENCE" \
                $SHARED_ENV_PARAMS \
             --query properties.outputs -o json > outputs.json
           echo "apim_url=$(jq -r .apimGatewayUrl.value outputs.json)" >> "$GITHUB_OUTPUT"

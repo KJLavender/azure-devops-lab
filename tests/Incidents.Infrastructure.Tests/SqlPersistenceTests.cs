@@ -32,7 +32,7 @@ public class SqlPersistenceTests(SqlServerFixture sql)
     private static async Task<Incident> SeedAsync(string cs)
     {
         await using var db = SqlServerFixture.NewContext(cs);
-        var incident = Incident.Report("EQ-A3 蝕刻機 溫度過高", "92°C", Clock.GetUtcNow());
+        var incident = Incident.Report("EQ-A3 蝕刻機 溫度過高", "92°C", "reporter", Clock.GetUtcNow());
         await Repository(db).AddAsync(incident, null, default);
         return incident;
     }
@@ -61,7 +61,7 @@ public class SqlPersistenceTests(SqlServerFixture sql)
         var cs = await sql.CreateDatabaseAsync();
         await using (var db = SqlServerFixture.NewContext(cs, new FailWhenWritingOutbox()))
         {
-            var incident = Incident.Report("EQ-B7 薄膜沉積 溫度過高", "", Clock.GetUtcNow());
+            var incident = Incident.Report("EQ-B7 薄膜沉積 溫度過高", "", "reporter", Clock.GetUtcNow());
             await Assert.ThrowsAnyAsync<Exception>(() => Repository(db).AddAsync(incident, null, default));
         }
 
@@ -81,8 +81,8 @@ public class SqlPersistenceTests(SqlServerFixture sql)
         await using var bob = SqlServerFixture.NewContext(cs);
         var a = (await Repository(alice).GetAsync(seeded.Id, default))!;
         var b = (await Repository(bob).GetAsync(seeded.Id, default))!;
-        a.Assign("Alice", Clock.GetUtcNow());
-        b.Assign("Bob", Clock.GetUtcNow());
+        a.Assign("Alice", "lead", Clock.GetUtcNow());
+        b.Assign("Bob", "lead", Clock.GetUtcNow());
 
         await Repository(alice).UpdateAsync(a, default);
         await Assert.ThrowsAsync<ConcurrencyConflictException>(() => Repository(bob).UpdateAsync(b, default));
@@ -101,9 +101,9 @@ public class SqlPersistenceTests(SqlServerFixture sql)
         {
             var repo = Repository(db);
             var incident = (await repo.GetAsync(seeded.Id, default))!;
-            incident.Assign("Alice", Clock.GetUtcNow());
+            incident.Assign("Alice", "lead", Clock.GetUtcNow());
             await repo.UpdateAsync(incident, default);
-            incident.Resolve("更換風扇", Clock.GetUtcNow());
+            incident.Resolve("更換風扇", "lead", Clock.GetUtcNow());
             await repo.UpdateAsync(incident, default);
         }
 
@@ -177,13 +177,13 @@ public class SqlPersistenceTests(SqlServerFixture sql)
         var now = Clock.GetUtcNow();
         await using (var db = SqlServerFixture.NewContext(cs))
         {
-            var incident = Incident.Report("EQ-C1 黃光曝光 溫度過高", "", now);
+            var incident = Incident.Report("EQ-C1 黃光曝光 溫度過高", "", "reporter", now);
             await Repository(db).AddAsync(incident, new IdempotencyRecord("EQ-C1-1", "hash", incident.Id, now), default);
         }
 
         await using (var db = SqlServerFixture.NewContext(cs))
         {
-            var duplicate = Incident.Report("EQ-C1 黃光曝光 溫度過高", "", now);
+            var duplicate = Incident.Report("EQ-C1 黃光曝光 溫度過高", "", "reporter", now);
             await Assert.ThrowsAsync<DuplicateIdempotencyKeyException>(() =>
                 Repository(db).AddAsync(duplicate, new IdempotencyRecord("EQ-C1-1", "hash", duplicate.Id, now), default));
         }
@@ -199,10 +199,10 @@ public class SqlPersistenceTests(SqlServerFixture sql)
         var now = Clock.GetUtcNow();
         await using (var db = SqlServerFixture.NewContext(cs))
         {
-            var incident = Incident.Report("EQ-D2 CMP 研磨 溫度過高", "", now);
+            var incident = Incident.Report("EQ-D2 CMP 研磨 溫度過高", "", "reporter", now);
             await Repository(db).AddAsync(incident, new IdempotencyRecord("old-key", "hash", incident.Id, now.AddDays(-2)), default);
             await new SqlOutboxStore(db, Clock).ProcessBatchAsync(10, (_, _) => Task.CompletedTask, default);
-            var other = Incident.Report("還沒送的", "", now);
+            var other = Incident.Report("還沒送的", "", "reporter", now);
             await Repository(db).AddAsync(other, null, default);
         }
 

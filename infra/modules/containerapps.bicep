@@ -20,6 +20,9 @@ param sqlServerFqdn string
 param apiDatabaseName string
 param notifierDatabaseName string
 
+@description('API 的 Application ID URI；空白的話 API 會拒絕啟動（正式環境一定要登入）')
+param apiAudience string
+
 @description('Canary：目前正在服務的 revision。空白代表沒有舊版（第一次部署），新版直接拿 100%')
 param canaryStableRevision string = ''
 
@@ -109,6 +112,9 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'ServiceBus__FullyQualifiedNamespace', value: serviceBusNamespace }
             { name: 'ServiceBus__TopicName', value: topicName }
             { name: 'Health__ForceFail', value: string(forceHealthFail) }
+            // 用 Entra ID 驗證呼叫端的 token；角色（app roles）決定能做什麼
+            { name: 'Auth__TenantId', value: subscription().tenantId }
+            { name: 'Auth__Audience', value: apiAudience }
           ])
           probes: apiIsPlaceholder ? [] : probes
         }
