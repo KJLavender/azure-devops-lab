@@ -67,13 +67,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Image name and Dockerfile
         id: img
+        env:
+          SERVICE: ${{ matrix.service }}
         run: |
-          case "${{ matrix.service }}" in
+          case "$SERVICE" in
             api) project=Incidents.Api ;;
             notifier) project=Incidents.Notifier ;;
           esac
           # GHCR 的名稱要小寫
-          echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/incident-${{ matrix.service }}" >> "$GITHUB_OUTPUT"
+          echo "name=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/incident-$SERVICE" >> "$GITHUB_OUTPUT"
           echo "dockerfile=src/$project/Dockerfile" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -89,8 +91,9 @@ jobs:
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
       - name: Check container runs as non-root and /health works
+        env:
+          IMAGE: ${{ steps.img.outputs.name }}:${{ github.sha }}
         run: |
-          IMAGE=${{ steps.img.outputs.name }}:${{ github.sha }}
           # chiseled image 裡沒有 shell 和 id 指令，改看 image 設定的使用者
           user=$(docker image inspect --format '{{.Config.User}}' "$IMAGE")
           echo "image user = ${user:-<empty>}"
@@ -238,8 +241,8 @@ jobs:
 
           version=$(curl -s http://localhost:5080/ | sed -E 's/.*"version":"([^"]*)".*/\1/')
           echo "running version = $version"
-          if [ "$version" != "${{ github.sha }}" ]; then
-            echo "::error::expected version ${{ github.sha }}, got $version"; exit 1
+          if [ "$version" != "$GITHUB_SHA" ]; then
+            echo "::error::expected version $GITHUB_SHA, got $version"; exit 1
           fi
 
       - name: Notifier health

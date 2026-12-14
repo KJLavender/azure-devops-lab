@@ -37,7 +37,11 @@ jobs:
       tag: ${{ steps.t.outputs.tag }}
     steps:
       - id: t
-        run: echo "tag=${{ inputs.image_tag || github.event.workflow_run.head_sha || github.sha }}" >> "$GITHUB_OUTPUT"
+        env:
+          TAG: ${{ inputs.image_tag || github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          [[ "$TAG" =~ ^[0-9a-f]{7,40}$ ]] || { echo "::error::image_tag must be a commit SHA"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
   dev:
     needs: resolve
