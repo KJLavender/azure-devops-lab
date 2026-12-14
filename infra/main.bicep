@@ -4,8 +4,8 @@
 //   az deployment group create   -g rg-incident-dev -f infra/main.bicep -p infra/main.dev.bicepparam
 //
 // CD 分三次部署（deploy.yml）：
-//   1. deployApps=false：資料庫、身分、權限、migration Job 等基礎設施（API 還是舊版）
-//   2. 跑 migration Job 更新資料表
+//   1. deployApps=false：資料庫、身分、權限、migration Job 等基礎設施（服務還是舊版）
+//   2. 跑兩個 migration Job 更新資料表（API 和 Notifier 各有自己的資料庫）
 //   3. deployApps=true：換新版本的 API 和 Notifier；驗證過後再部署 APIM
 targetScope = 'resourceGroup'
 
@@ -69,13 +69,12 @@ module monitoring 'modules/monitoring.bicep' = {
   }
 }
 
-module messaging 'modules/eventhub.bicep' = {
+module messaging 'modules/servicebus.bicep' = {
   name: 'messaging'
   params: {
     location: location
     namePrefix: namePrefix
     suffix: suffix
-    environmentName: environmentName
     tags: tags
   }
 }
@@ -94,8 +93,8 @@ module rbac 'modules/rbac.bicep' = {
   params: {
     apiPrincipalId: identities.outputs.api.principalId
     notifierPrincipalId: identities.outputs.notifier.principalId
-    eventHubNamespaceName: messaging.outputs.namespaceName
-    checkpointStorageAccountName: messaging.outputs.storageAccountName
+    serviceBusNamespaceName: messaging.outputs.namespaceName
+    topicName: messaging.outputs.topicName
     appInsightsName: monitoring.outputs.appInsightsName
   }
 }
@@ -125,21 +124,45 @@ module environment 'modules/environment.bicep' = {
 }
 
 var apiIsPlaceholder = startsWith(apiImage, 'mcr.microsoft.com/k8se/quickstart')
+var notifierIsPlaceholder = startsWith(notifierImage, 'mcr.microsoft.com/k8se/quickstart')
 
-module migration 'modules/migration.bicep' = if (!apiIsPlaceholder) {
-  name: 'migration'
+// 每個服務各自一個 migration Job：用自己的 image 更新自己的資料庫，並建立自己的資料庫使用者
+module apiMigration 'modules/migration.bicep' = if (!apiIsPlaceholder) {
+  name: 'api-migration'
   params: {
     location: environment.outputs.location
     namePrefix: namePrefix
+    jobSuffix: 'api-migrate'
+    connectionStringName: 'Incidents'
     tags: tags
     environmentId: environment.outputs.id
     image: apiImage
     migratorIdentityId: identities.outputs.migrator.id
     migratorClientId: identities.outputs.migrator.clientId
     sqlServerFqdn: sql.outputs.serverFqdn
-    databaseName: sql.outputs.databaseName
+    databaseName: sql.outputs.databaseNames[0]
     readWriteIdentities: [
       { name: identities.outputs.api.name, clientId: identities.outputs.api.clientId }
+    ]
+  }
+}
+
+module notifierMigration 'modules/migration.bicep' = if (!notifierIsPlaceholder) {
+  name: 'notifier-migration'
+  params: {
+    location: environment.outputs.location
+    namePrefix: namePrefix
+    jobSuffix: 'notifier-migrate'
+    connectionStringName: 'Notifier'
+    tags: tags
+    environmentId: environment.outputs.id
+    image: notifierImage
+    migratorIdentityId: identities.outputs.migrator.id
+    migratorClientId: identities.outputs.migrator.clientId
+    sqlServerFqdn: sql.outputs.serverFqdn
+    databaseName: sql.outputs.databaseNames[1]
+    readWriteIdentities: [
+      { name: identities.outputs.notifier.name, clientId: identities.outputs.notifier.clientId }
     ]
   }
 }
@@ -158,14 +181,14 @@ module apps 'modules/containerapps.bicep' = if (deployApps) {
     notifierImage: notifierImage
     appVersion: appVersion
     forceHealthFail: forceHealthFail
-    eventHubNamespaceName: messaging.outputs.namespaceName
-    eventHubName: messaging.outputs.eventHubName
-    checkpointStorageAccountName: messaging.outputs.storageAccountName
-    checkpointContainerName: messaging.outputs.checkpointContainerName
+    serviceBusNamespace: messaging.outputs.fullyQualifiedNamespace
+    topicName: messaging.outputs.topicName
+    subscriptionName: messaging.outputs.subscriptionName
     apiIdentity: identities.outputs.api
     notifierIdentity: identities.outputs.notifier
     sqlServerFqdn: sql.outputs.serverFqdn
-    databaseName: sql.outputs.databaseName
+    apiDatabaseName: sql.outputs.databaseNames[0]
+    notifierDatabaseName: sql.outputs.databaseNames[1]
   }
 }
 
@@ -186,7 +209,9 @@ output notifierUrl string = deployApps ? apps!.outputs.notifierUrl : ''
 output notifierAppName string = deployApps ? apps!.outputs.notifierAppName : ''
 output apimGatewayUrl string = deployApps && deployApim ? apim!.outputs.apiBaseUrl : ''
 output apimName string = deployApps && deployApim ? apim!.outputs.apimName : ''
-output migrationJobName string = apiIsPlaceholder ? '' : migration!.outputs.name
+output migrationJobNames array = concat(
+  apiIsPlaceholder ? [] : [apiMigration!.outputs.name],
+  notifierIsPlaceholder ? [] : [notifierMigration!.outputs.name])
 output sqlServerName string = sql.outputs.serverName
-output eventHubNamespace string = messaging.outputs.namespaceName
+output serviceBusNamespace string = messaging.outputs.namespaceName
 output logAnalyticsWorkspaceName string = monitoring.outputs.logAnalyticsWorkspaceName

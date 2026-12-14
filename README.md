@@ -2,7 +2,7 @@
 
 **English** | [繁體中文](README.zh-TW.md)
 
-A small practice project. It is a .NET service where people report equipment problems ("incidents"). The project covers the whole path from code to Azure: tests, container images, CI/CD with GitHub Actions, infrastructure written as code (Bicep), an API gateway (APIM), events through Event Hub, and monitoring.
+A small practice project. It is a .NET service where people report equipment problems ("incidents"). The project covers the whole path from code to Azure: tests, container images, CI/CD with GitHub Actions, infrastructure written as code (Bicep), an API gateway (APIM), a SQL database, events through Service Bus, and monitoring.
 
 The service itself is small on purpose. The point is the delivery pipeline around it.
 
@@ -11,12 +11,13 @@ The service itself is small on purpose. The point is the delivery pipeline aroun
 - You report an incident through the API. It starts as `Open`.
 - Someone gets assigned (`Assigned`), then closes it with a resolution (`Resolved`).
 - The order is fixed: `Open → Assigned → Resolved`. Jumping from `Open` straight to `Resolved` is rejected with HTTP 409.
-- Every status change sends an event to Azure Event Hub (a managed message queue). A second service, the Notifier, reads those events and writes a notification record. The two services never call each other directly.
+- Every status change sends an event to Azure Service Bus (a managed message queue). A second service, the Notifier, reads those events and writes a notification record. The two services never call each other directly, and each has its own database.
 
 ```
-Client → APIM → Incident API (Container Apps) → Event Hub → Notifier (Container Apps)
-                        │                                        │
-                        └──────→ Application Insights / Log Analytics ←┘
+Client → APIM → Incident API (Container Apps) → Service Bus → Notifier (Container Apps)
+                   │        │                                    │      │
+                   │        └─ SQL: incidents      SQL: notifier ─┘      │
+                   └──────→ Application Insights / Log Analytics ←───────┘
 ```
 
 - **APIM** (API Management): a gateway in front of the API. It checks the subscription key and limits how often a client can call.
@@ -31,10 +32,11 @@ The code is split into layers (DDD style). The business rules know nothing about
 src/
   Incidents.Domain/          Incident entity and the status rules. No outside packages.
   Incidents.Application/     Use cases: report, assign, resolve.
-  Incidents.Infrastructure/  SQL Server storage (EF Core), the outbox, and the Event Hub publisher.
+  Incidents.Infrastructure/  SQL Server storage (EF Core), the outbox, and the Service Bus publisher.
+  Incidents.Database/        Shared database helpers: SQL or in-memory, migrations, database users.
   Incidents.Contracts/       The event message format shared by both services.
   Incidents.Api/             HTTP endpoints, /health, OpenAPI document.
-  Incidents.Notifier/        Reads Event Hub and records notifications.
+  Incidents.Notifier/        Reads Service Bus and records notifications in its own database.
   Incidents.Mcp/             MCP server, so AI assistants can call the API as tools.
 tests/                       xUnit tests for Domain, API, Notifier, the MCP server, and SQL Server
                              integration tests (Testcontainers).
@@ -69,7 +71,7 @@ The board has three parts:
 - **Incident board**: Open / Assigned / Resolved columns. You can assign and resolve, report by hand, or press "直接結案（會被擋）" to skip a step and watch the API refuse it with 409.
 - **Request log**: every request the page sent and the status code it got back. The page refreshes every 2 seconds, so changes made elsewhere (curl, or an AI assistant through MCP) show up too, marked as external.
 
-Without Event Hub settings, the API just writes events to its log. Example smoke test output:
+Without Service Bus settings, the API just writes events to its log. Example smoke test output:
 
 ```
   ok   GET /health → HTTP 200
@@ -128,15 +130,20 @@ Errors: bad input or broken JSON → 400, unknown id → 404, wrong status order
 
 ## Data and events
 
-**Storage.** The API stores incidents in SQL Server through EF Core. Each service owns its own database; the Notifier never reads the API's tables. Table changes are EF Core migrations in `src/Incidents.Infrastructure/Persistence/Migrations`. A test fails if someone changes the model without adding a migration.
+**Storage.** Both services use SQL Server through EF Core, each with its own database: `incidents` for the API, `notifier` for the Notifier. Neither reads the other's tables. Table changes are EF Core migrations (`src/Incidents.Infrastructure/Persistence/Migrations`, `src/Incidents.Notifier/Data/Migrations`). A test fails if someone changes a model without adding a migration.
 
-**Updating the tables.** `dotnet Incidents.Api.dll migrate` applies pending migrations and exits. Deploys run it first, then roll out the new version: a Kubernetes Job here, a Container Apps Job on Azure. The API doesn't migrate on startup, because several replicas starting at once would all try to change the tables. Since old and new versions run side by side for a while (and a rollback brings the old one back), a migration must not break the old code. Add a column first; drop the old one in a later release, once rollback is no longer needed.
+**Updating the tables.** `dotnet Incidents.Api.dll migrate` (and the same for the Notifier) applies pending migrations and exits. Deploys run it first, then roll out the new version: a Kubernetes Job here, a Container Apps Job on Azure. The API doesn't migrate on startup, because several replicas starting at once would all try to change the tables. Since old and new versions run side by side for a while (and a rollback brings the old one back), a migration must not break the old code. Add a column first; drop the old one in a later release, once rollback is no longer needed.
 
 **Two people changing the same incident.** Each row has a `rowversion` column that SQL Server changes on every update. If Alice and Bob both open the same incident and both press "assign", the second save finds a different version and gets 409 instead of silently overwriting the first one.
 
-**Events never get lost: the outbox.** Saving an incident and sending its event used to be two separate steps. If Event Hub was down in between, the incident changed but the event was gone. Now the event is written to an `OutboxMessages` table in the same transaction as the incident, so both are saved or neither is. A background service in the API reads the table and sends the events to Event Hub in order, then marks them sent. If sending fails, the rows stay and are retried with a growing delay. With several API replicas, a SQL Server lock (`sp_getapplock`) lets only one of them send at a time, so the order holds. If that replica dies, the lock is released and another one takes over.
+**Events never get lost: the outbox.** Saving an incident and sending its event used to be two separate steps. If the message queue was down in between, the incident changed but the event was gone. Now the event is written to an `OutboxMessages` table in the same transaction as the incident, so both are saved or neither is. A background service in the API reads the table and sends the events to Service Bus in order, then marks them sent. If sending fails, the rows stay and are retried with a growing delay. With several API replicas, a SQL Server lock (`sp_getapplock`) lets only one of them send at a time, so the order holds. If that replica dies, the lock is released and another one takes over.
 
-The outbox can send an event twice: it might crash after sending and before marking the row as sent. So every event carries an `EventId`, and the receiver must skip IDs it has already handled. Event Hub itself also delivers at least once.
+The outbox can send an event twice: it might crash after sending and before marking the row as sent. Every event carries an `EventId`, and two layers catch the repeat:
+
+- Service Bus duplicate detection: the topic drops a message whose `MessageId` (= `EventId`) it has seen in the last hour.
+- The Notifier itself: it stores each notification with the `EventId` as primary key, so a second copy can't be written. Service Bus delivers at least once, so the receiver gets the same message again if it crashes before confirming it. Handling an event twice has the same result as handling it once (idempotent), even with two Notifier replicas.
+
+**Messaging: Service Bus.** The API sends to the topic `incident-events`; the Notifier reads from its subscription `notifier`. Each message's session is its incident ID, so events for one incident are handled in order by one receiver at a time, while different incidents run in parallel. A message the Notifier can't parse goes straight to the dead-letter queue. One that keeps failing goes there after 10 tries, so it doesn't block the rest. Event Hub, used before, suits large streams of telemetry, such as machine temperatures every second. These business events need each one handled, so Service Bus fits better.
 
 **Retries that don't duplicate.** A client that isn't sure its `POST /incidents` went through (a timeout, a dropped connection) can send it again with the same `Idempotency-Key` header. The API returns the incident created the first time, adds `Idempotent-Replayed: true`, and doesn't create a new one. Keys are kept for 24 hours. Using the same key for different content returns 422.
 
@@ -186,7 +193,7 @@ The same two images also run on Kubernetes. `k8s/base` holds the manifests, and 
 
 In CI, the `Kubernetes (kind)` job starts a cluster inside the GitHub runner with [kind](https://kind.sigs.k8s.io/) (Kubernetes in Docker) and loads both images. It creates the database password and connection string as Secrets, then applies the manifests. The kind overlay adds a SQL Server pod; in production you would use a managed database. The job waits for the migration Job to finish and for the rollout, then runs the smoke test through the Service and checks the running version equals the commit SHA. If anything fails it prints pods, events and logs.
 
-The `incidents` namespace uses the `restricted` Pod Security level, the strictest built-in one. Kubernetes refuses any pod that does not meet it, so each container must: run as non-root, block privilege escalation, drop all Linux capabilities, use the default seccomp profile, and keep its root filesystem read-only (only `/tmp` is writable). SQL Server is the one exception to the read-only rule, since it writes its data files. The API runs 2 replicas. The Notifier runs 1, because it still keeps its list of notifications in memory.
+The `incidents` namespace uses the `restricted` Pod Security level, the strictest built-in one. Kubernetes refuses any pod that does not meet it, so each container must: run as non-root, block privilege escalation, drop all Linux capabilities, use the default seccomp profile, and keep its root filesystem read-only (only `/tmp` is writable). SQL Server is the one exception to the read-only rule, since it writes its data files. The API and the Notifier run 2 replicas each.
 
 Try it locally (needs Docker, kind and kubectl):
 
@@ -218,7 +225,7 @@ The Azure side has two layers, run by different people:
 What the platform layer sets up:
 
 - **A deploy identity per environment.** dev and prod each get their own GitHub OIDC identity. Each one trusts tokens only from its own GitHub Environment and has rights only on its own resource group, so a broken dev pipeline can't touch prod.
-- **Limited role assignment.** CD has to give the apps' managed identities access to Event Hub, Storage and Application Insights, so the deploy identity holds Role Based Access Control Administrator. An ABAC condition limits it to those few data roles, given to managed identities only. Even a hijacked pipeline couldn't make someone Owner.
+- **Limited role assignment.** CD has to give the apps' managed identities access to Service Bus and Application Insights, so the deploy identity holds Role Based Access Control Administrator. An ABAC condition limits it to those few data roles, given to managed identities only. Even a hijacked pipeline couldn't make someone Owner.
 - **Azure Policy (Deny).** A deployment is rejected if: SQL allows passwords; Storage allows account keys; Event Hub or Service Bus allows keys; a container app accepts plain HTTP or has no managed identity; a resource sits outside the allowed regions.
 - **Budget.** The subscription Owners get an email at 80% of the monthly budget, or when the forecast goes over 100%.
 
@@ -234,8 +241,8 @@ Steps:
 
 **What CD deploys, and in what order:**
 
-1. Infrastructure, with the API still on the old version: Azure SQL, one user-assigned managed identity per service plus one for migrations, their role assignments, Event Hub, monitoring, and the migration job.
-2. The migration job: a Container Apps Job running `Incidents.Api migrate`. Its identity is the SQL Entra admin. It updates the tables and makes the API's identity a database user with read and write rights only.
+1. Infrastructure, with the API still on the old version: Azure SQL, one user-assigned managed identity per service plus one for migrations, their role assignments, Service Bus, monitoring, and the two migration jobs.
+2. The migration jobs: Container Apps Jobs running `migrate` with each service's own image. Their identity is the SQL Entra admin. Each updates its service's tables and makes that service's identity a database user with read and write rights only.
 3. The new API and Notifier, then the checks (new revision ready, right version, smoke test, Notifier got events).
 4. APIM.
 
@@ -244,7 +251,7 @@ Steps:
 **Azure SQL free offer.** Each database gets 100,000 vCore seconds and 32 GB per month at no cost. If the free amount runs out, the database pauses until next month instead of billing. The API's readiness check touches the database every 5 seconds, which keeps it awake, so the free amount lasts about two to three days of continuous running. A real production database would use a paid tier. SQL uses a public endpoint that only accepts Azure services; production would use a Private Endpoint, which needs the Container Apps environment in a VNet.
 
 
-Regions: dev goes to `eastasia` and prod to `southeastasia` (set `DEV_LOCATION` / `PROD_LOCATION` when running the platform script). A free trial subscription allows only one Container Apps environment in total. With the repo variable `SHARE_CONTAINERAPPS_ENV=true`, prod runs its two apps in dev's environment; everything else (SQL, Event Hub, Storage, monitoring, APIM, identities) stays separate. The platform script gives prod's deploy identity one extra right: a custom role with only "read" and "join" on dev's environment. Prod's container console logs then land in dev's Log Analytics workspace, while its traces still go to prod's Application Insights. On a normal subscription, leave the variable unset and each environment gets its own. Optional: Put an email in `alertEmail` in `infra/main.*.bicepparam` to get the "too many failed requests in 5 minutes" alert.
+Regions: dev goes to `eastasia` and prod to `southeastasia` (set `DEV_LOCATION` / `PROD_LOCATION` when running the platform script). A free trial subscription allows only one Container Apps environment in total. With the repo variable `SHARE_CONTAINERAPPS_ENV=true`, prod runs its two apps in dev's environment; everything else (SQL, Service Bus, monitoring, APIM, identities) stays separate. The platform script gives prod's deploy identity one extra right: a custom role with only "read" and "join" on dev's environment. Prod's container console logs then land in dev's Log Analytics workspace, while its traces still go to prod's Application Insights. On a normal subscription, leave the variable unset and each environment gets its own. Optional: Put an email in `alertEmail` in `infra/main.*.bicepparam` to get the "too many failed requests in 5 minutes" alert.
 
 ## Status
 
@@ -260,12 +267,12 @@ Regions: dev goes to `eastasia` and prod to `southeastasia` (set `DEV_LOCATION` 
 | Docker image build, non-root check, push to GHCR | Passed in GitHub Actions (container runs as UID 1654, `/health` OK, version = commit SHA) |
 | Deploy to Azure with OIDC | Done. dev deploys on every merge; prod waited for approval and then deployed |
 | APIM | No key → 401. With key → 200. 15 calls in a row → 429 from about the 9th call (the Consumption tier counts approximately, so one 200 slipped in between) |
-| Event Hub flow | Every status change reached the Notifier |
-| Notifier stopped and restarted | Events sent while it was off were received after restart (it resumes from its checkpoint) |
+| Event Hub flow (before the move to Service Bus) | Every status change reached the Notifier |
+| Notifier stopped and restarted (Event Hub) | Events sent while it was off were received after restart (it resumed from its checkpoint) |
 | Rollback 1: switch revision | 19 seconds (`scripts/rollback-revision.sh dev`) |
 | Rollback 2: `git revert` | 9 min 46 s from starting the revert to dev serving the fixed version: revert PR CI ≈ 1.5 min, waiting for `main` CI ≈ 1.5 min, CD ≈ 6.5 min |
 | A bad infra change | A wrong health probe path passed CI (tests don't cover Bicep), but CD stopped at dev because the new revision never became ready. prod was not touched and users kept getting the previous version |
-| Monitoring | `errors-per-hour.kql` and `trace-one-incident.kql` return data. One trace covers API request → Event Hub send → Notifier processing → checkpoint |
+| Monitoring | `errors-per-hour.kql` and `trace-one-incident.kql` return data. One trace covered API request → Event Hub send → Notifier processing → checkpoint (before the outbox and Service Bus) |
 | Failure alert email | Not set up (`alertEmail` is empty) |
 
 ## What the first real deploy taught us
@@ -281,6 +288,5 @@ Everything passed locally and in CI, but the first runs on Azure still failed in
 
 ## Known limits
 
-- The Notifier doesn't skip duplicate `EventId`s yet, and it keeps its notifications in memory.
 - The Notifier has public ingress only so `/notifications` can be shown in a demo.
 - The APIM `rate-limit` policy and tier features change over time. Check the Azure docs before relying on them.

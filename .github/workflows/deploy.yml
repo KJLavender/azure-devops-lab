@@ -113,28 +113,33 @@ jobs:
         run: |
           # shellcheck disable=SC2086
           az deployment group create -g "$RG" -n "cd-$GITHUB_RUN_ID-infra"             -f infra/main.bicep -p "infra/main.$ENVIRONMENT.bicepparam"             -p apiImage="$API_IMAGE" notifierImage="$NOTIFIER_IMAGE"                appVersion="$IMAGE_TAG" forceHealthFail="$FORCE_HEALTH_FAIL"                $SHARED_ENV_PARAMS deployApps=false deployApim=false             --query properties.outputs -o json > infra-outputs.json
-          echo "job=$(jq -r .migrationJobName.value infra-outputs.json)" >> "$GITHUB_OUTPUT"
+          echo "jobs=$(jq -r '.migrationJobNames.value | join(" ")' infra-outputs.json)" >> "$GITHUB_OUTPUT"
 
       # 第二段：先更新資料表，再換新版程式。migration 要向下相容（先加欄位、之後才刪），
       # 所以這段時間還在跑的舊版本不會壞掉。
-      - name: Migrate the database
+      - name: Migrate the databases
         env:
-          JOB: ${{ steps.infra.outputs.job }}
+          JOBS: ${{ steps.infra.outputs.jobs }}
         run: |
-          execution=$(az containerapp job start -g "$RG" -n "$JOB" --query name -o tsv)
-          echo "started $execution"
-          for i in $(seq 1 60); do
-            status=$(az containerapp job execution show -g "$RG" -n "$JOB" --job-execution-name "$execution" --query properties.status -o tsv)
-            case "$status" in
-              Succeeded) echo "migration succeeded (after $i check(s))"; exit 0 ;;
-              Failed|Stopped|Degraded)
-                echo "::error::migration $status"
-                az containerapp job logs show -g "$RG" -n "$JOB" --execution "$execution" --container migrate --format text 2>/dev/null | tail -40 || true
-                exit 1 ;;
-            esac
-            echo "migration: ${status:-starting} ($i)"; sleep 10
-          done
-          echo "::error::migration did not finish in 10 minutes"; exit 1
+          migrate() { # <job>
+            local job="$1" execution status
+            execution=$(az containerapp job start -g "$RG" -n "$job" --query name -o tsv)
+            echo "$job: started $execution"
+            for i in $(seq 1 60); do
+              # 查狀態的 API 偶爾會回 500：當成「還不知道」，下一輪再查，不要讓整個部署失敗
+              status=$(az containerapp job execution show -g "$RG" -n "$job" --job-execution-name "$execution"                 --query properties.status -o tsv 2>/dev/null || true)
+              case "$status" in
+                Succeeded) echo "$job: succeeded (after $i check(s))"; return 0 ;;
+                Failed|Stopped|Degraded)
+                  echo "::error::$job $status"
+                  az containerapp job logs show -g "$RG" -n "$job" --execution "$execution" --container migrate --format text 2>/dev/null | tail -40 || true
+                  return 1 ;;
+              esac
+              echo "$job: ${status:-starting} ($i)"; sleep 10
+            done
+            echo "::error::$job did not finish in 10 minutes"; return 1
+          }
+          for job in $JOBS; do migrate "$job"; done
 
       # 第三段：部署新版本的服務，APIM 先不動（deployApim=false）。
       # APIM 會從 API 抓 OpenAPI 文件，要等新版本真的上線、驗證過再部署它，不然會抓到舊版。

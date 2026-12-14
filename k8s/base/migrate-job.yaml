@@ -1,4 +1,4 @@
-# 更新資料表（EF Core migrations）。跟 API 用同一個 image，只是帶 migrate 參數：做完就結束，不開網站。
+# 更新資料表（EF Core migrations）。每個服務一個 Job，用自己的 image 帶 migrate 參數：做完就結束，不開網站。
 # 部署順序是「先 migrate、再換新版程式」，所以 migration 要向下相容（先加欄位，確定不退版了再刪舊欄位），
 # 新舊版本同時在跑的那段時間才不會出錯。
 # 正式環境通常交給 Helm hook 或 Argo CD 的 sync wave 控制順序；這裡由 CI 等 Job 完成再做 smoke test。
@@ -30,6 +30,52 @@ spec:
             - name: ConnectionStrings__Incidents
               valueFrom:
                 secretKeyRef: { name: incident-db, key: connection-string }
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: incident-notifier-db-migrate
+  labels:
+    app: incident-notifier-db-migrate
+spec:
+  backoffLimit: 10
+  template:
+    metadata:
+      labels:
+        app: incident-notifier-db-migrate
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: ghcr.io/kjlavender/incident-notifier:latest
+          args: ["migrate"]
+          env:
+            - name: ConnectionStrings__Notifier
+              valueFrom:
+                secretKeyRef: { name: incident-db, key: notifier-connection-string }
           resources:
             requests:
               cpu: 100m

@@ -1,5 +1,5 @@
 // Incident API + Notifier。
-// 兩個服務都用自己的 user-assigned Managed Identity 存取 SQL、Event Hub、Storage、Application Insights，
+// 兩個服務都用自己的 user-assigned Managed Identity 存取 SQL、Service Bus、Application Insights，
 // 設定裡沒有任何密碼或金鑰（連 secret 都不需要）。
 param location string
 param namePrefix string
@@ -11,14 +11,14 @@ param apiImage string
 param notifierImage string
 param appVersion string
 param forceHealthFail bool
-param eventHubNamespaceName string
-param eventHubName string
-param checkpointStorageAccountName string
-param checkpointContainerName string
+param serviceBusNamespace string
+param topicName string
+param subscriptionName string
 param apiIdentity object
 param notifierIdentity object
 param sqlServerFqdn string
-param databaseName string
+param apiDatabaseName string
+param notifierDatabaseName string
 
 // 公開的測試 image 聽 80 port、沒有 /health；我們自己的 image 聽 8080、有 /health
 var apiIsPlaceholder = startsWith(apiImage, 'mcr.microsoft.com/k8se/quickstart')
@@ -28,12 +28,8 @@ resource appInsights 'Microsoft.Insights/components@2020-02-02' existing = {
   name: appInsightsName
 }
 
-resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
-  name: checkpointStorageAccountName
-}
-
 // liveness 只看程式本身；readiness 多看資料庫（連不到時先不分流量，但不重啟）
-var apiProbes = [
+var probes = [
   {
     type: 'Liveness'
     httpGet: { path: '/health', port: 8080 }
@@ -50,20 +46,9 @@ var apiProbes = [
   }
 ]
 
-var notifierProbes = [
-  {
-    type: 'Liveness'
-    httpGet: { path: '/health', port: 8080 }
-    initialDelaySeconds: 5
-    periodSeconds: 10
-  }
-  {
-    type: 'Readiness'
-    httpGet: { path: '/health', port: 8080 }
-    initialDelaySeconds: 3
-    periodSeconds: 5
-  }
-]
+// 沒有密碼：用 Managed Identity 登入（User Id 是這個身分的 client ID）
+func sqlConnection(server string, database string, clientId string) string =>
+  'Server=tcp:${server},1433;Database=${database};Authentication=Active Directory Managed Identity;User Id=${clientId};Encrypt=True;Connect Timeout=60'
 
 // 兩個服務共用的設定。App Insights 的連線字串只是「資料要送去哪」，關掉金鑰上傳後不算密碼
 var telemetryEnv = [
@@ -109,15 +94,12 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
             { name: 'OTEL_SERVICE_NAME', value: 'incident-api' }
             // DefaultAzureCredential 用這個決定要用哪一個 user-assigned identity
             { name: 'AZURE_CLIENT_ID', value: apiIdentity.clientId }
-            {
-              name: 'ConnectionStrings__Incidents'
-              value: 'Server=tcp:${sqlServerFqdn},1433;Database=${databaseName};Authentication=Active Directory Managed Identity;User Id=${apiIdentity.clientId};Encrypt=True;Connect Timeout=60'
-            }
-            { name: 'EventHub__FullyQualifiedNamespace', value: '${eventHubNamespaceName}.servicebus.windows.net' }
-            { name: 'EventHub__Name', value: eventHubName }
+            { name: 'ConnectionStrings__Incidents', value: sqlConnection(sqlServerFqdn, apiDatabaseName, apiIdentity.clientId) }
+            { name: 'ServiceBus__FullyQualifiedNamespace', value: serviceBusNamespace }
+            { name: 'ServiceBus__TopicName', value: topicName }
             { name: 'Health__ForceFail', value: string(forceHealthFail) }
           ])
-          probes: apiIsPlaceholder ? [] : apiProbes
+          probes: apiIsPlaceholder ? [] : probes
         }
       ]
       scale: {
@@ -158,17 +140,18 @@ resource notifier 'Microsoft.App/containerApps@2024-03-01' = {
           env: concat(telemetryEnv, [
             { name: 'OTEL_SERVICE_NAME', value: 'incident-notifier' }
             { name: 'AZURE_CLIENT_ID', value: notifierIdentity.clientId }
-            { name: 'EventHub__FullyQualifiedNamespace', value: '${eventHubNamespaceName}.servicebus.windows.net' }
-            { name: 'EventHub__Name', value: eventHubName }
-            { name: 'EventHub__CheckpointContainerUri', value: '${storage.properties.primaryEndpoints.blob}${checkpointContainerName}' }
+            { name: 'ConnectionStrings__Notifier', value: sqlConnection(sqlServerFqdn, notifierDatabaseName, notifierIdentity.clientId) }
+            { name: 'ServiceBus__FullyQualifiedNamespace', value: serviceBusNamespace }
+            { name: 'ServiceBus__TopicName', value: topicName }
+            { name: 'ServiceBus__SubscriptionName', value: subscriptionName }
           ])
-          probes: notifierIsPlaceholder ? [] : notifierProbes
+          probes: notifierIsPlaceholder ? [] : probes
         }
       ]
       scale: {
-        // 一直開著才能持續收事件
+        // 一直開著才能持續收事件。處理過的事件記在資料庫，開兩份也不會重複通知
         minReplicas: 1
-        maxReplicas: 1
+        maxReplicas: 2
       }
     }
   }

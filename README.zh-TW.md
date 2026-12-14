@@ -2,7 +2,7 @@
 
 [English](README.md) | **繁體中文**
 
-一個練習用的小專案：用 .NET 寫一個「設備異常回報」服務，把從寫程式到上 Azure 的整條路都走一遍，包括測試、容器 image、GitHub Actions 的 CI/CD、用程式碼建基礎設施（Bicep）、API Gateway（APIM）、用 Event Hub 傳事件、監控。
+一個練習用的小專案：用 .NET 寫一個「設備異常回報」服務，把從寫程式到上 Azure 的整條路都走一遍，包括測試、容器 image、GitHub Actions 的 CI/CD、用程式碼建基礎設施（Bicep）、API Gateway（APIM）、SQL 資料庫、用 Service Bus 傳事件、監控。
 
 服務本身故意做得很小，重點是它外面那一整套交付流程。
 
@@ -11,12 +11,13 @@
 - 透過 API 回報一筆異常（Incident），一開始是 `Open`。
 - 指派給某人處理（`Assigned`），處理完填結果結案（`Resolved`）。
 - 順序是固定的：`Open → Assigned → Resolved`。想從 `Open` 直接跳到 `Resolved`，會回 HTTP 409 擋下來。
-- 每次狀態改變，都會發一筆事件到 Azure Event Hub（Azure 代管的訊息佇列）。另一個服務 Notifier 讀到事件就寫一筆通知紀錄。兩個服務從不直接呼叫對方。
+- 每次狀態改變，都會發一筆事件到 Azure Service Bus（Azure 代管的訊息佇列）。另一個服務 Notifier 讀到事件就寫一筆通知紀錄。兩個服務從不直接呼叫對方，也各有自己的資料庫。
 
 ```
-Client → APIM → Incident API（Container Apps）→ Event Hub → Notifier（Container Apps）
-                        │                                       │
-                        └──────→ Application Insights / Log Analytics ←┘
+Client → APIM → Incident API（Container Apps）→ Service Bus → Notifier（Container Apps）
+                   │        │                                    │      │
+                   │        └─ SQL: incidents      SQL: notifier ─┘      │
+                   └──────→ Application Insights / Log Analytics ←───────┘
 ```
 
 - **APIM**（API Management）：擋在 API 前面的閘道，檢查 subscription key、限制每個用戶多久能打幾次。
@@ -31,10 +32,11 @@ Client → APIM → Incident API（Container Apps）→ Event Hub → Notifier�
 src/
   Incidents.Domain/          Incident 實體和狀態規則，不依賴任何外部套件
   Incidents.Application/     使用案例：回報、指派、結案
-  Incidents.Infrastructure/  SQL Server 儲存（EF Core）、outbox，和發 Event Hub 事件
+  Incidents.Infrastructure/  SQL Server 儲存（EF Core）、outbox，和發 Service Bus 事件
+  Incidents.Database/        共用的資料庫工具：用 SQL 還是記憶體、migrations、資料庫使用者
   Incidents.Contracts/       兩個服務共用的事件格式
   Incidents.Api/             HTTP 端點、/health、OpenAPI 文件
-  Incidents.Notifier/        讀 Event Hub、記錄通知
+  Incidents.Notifier/        讀 Service Bus、把通知記在自己的資料庫
   Incidents.Mcp/             MCP server，讓 AI 助手能把 API 當工具用
 tests/                       Domain、API、Notifier、MCP server 的 xUnit 測試，
                              以及 SQL Server 的整合測試（Testcontainers）
@@ -69,7 +71,7 @@ bash scripts/smoke-test.sh http://localhost:5080
 - **異常看板**：Open / Assigned / Resolved 三欄。可以指派、結案，也可以人工回報，或按「直接結案（會被擋）」故意跳步，看 API 回 409 擋下。
 - **API 呼叫紀錄**：這個畫面送出的每個請求和回應碼。看板每 2 秒更新一次，所以從別的地方做的變更（curl，或 AI 透過 MCP）也會出現，並標成「外部」。
 
-沒有設定 Event Hub 的時候，API 只會把事件寫進 log。smoke test 跑起來長這樣：
+沒有設定 Service Bus 的時候，API 只會把事件寫進 log。smoke test 跑起來長這樣：
 
 ```
   ok   GET /health → HTTP 200
@@ -128,15 +130,20 @@ log 都寫到 stderr，因為 stdout 是用來傳 MCP 訊息的。
 
 ## 資料和事件
 
-**儲存**：API 用 EF Core 把資料存在 SQL Server。每個服務有自己的資料庫，Notifier 不會直接讀 API 的表。表結構的改動是 EF Core migrations，放在 `src/Incidents.Infrastructure/Persistence/Migrations`。有人改了資料模型卻忘了產生 migration，會有一個測試失敗。
+**儲存**：兩個服務都用 EF Core 把資料存在 SQL Server，而且各有自己的資料庫：API 用 `incidents`，Notifier 用 `notifier`，彼此不讀對方的表。表結構的改動是 EF Core migrations（`src/Incidents.Infrastructure/Persistence/Migrations`、`src/Incidents.Notifier/Data/Migrations`）。有人改了資料模型卻忘了產生 migration，會有測試失敗。
 
-**更新資料表**：`dotnet Incidents.Api.dll migrate` 會套用還沒跑過的 migrations，做完就結束。部署時先跑這一步，再換新版本的程式：這裡是 Kubernetes Job，Azure 上是 Container Apps Job。API 啟動時不自動 migrate，因為好幾個副本同時啟動會搶著改表。新舊版本會同時跑一段時間（退版時舊版也會回來），所以 migration 不能讓舊版程式壞掉：先加新欄位，等確定不會退版了，下一次再刪舊欄位。
+**更新資料表**：`dotnet Incidents.Api.dll migrate`（Notifier 也一樣）會套用還沒跑過的 migrations，做完就結束。部署時先跑這一步，再換新版本的程式：這裡是 Kubernetes Job，Azure 上是 Container Apps Job。API 啟動時不自動 migrate，因為好幾個副本同時啟動會搶著改表。新舊版本會同時跑一段時間（退版時舊版也會回來），所以 migration 不能讓舊版程式壞掉：先加新欄位，等確定不會退版了，下一次再刪舊欄位。
 
 **兩個人同時改同一筆**：每一列都有一個 `rowversion` 欄位，SQL Server 每次更新都會換一個新值。Alice 和 Bob 同時打開同一張單、都按了指派，後存的那個會發現版本不一樣，收到 409，不會默默蓋掉前一個人的修改。
 
-**事件不會掉：outbox**：以前「存資料」和「送事件」是分開的兩步，中間 Event Hub 剛好斷線的話，單子改了、事件卻沒了。現在事件會跟資料在同一個 transaction 寫進 `OutboxMessages` 表，要嘛都存進去，要嘛都沒存。API 裡的背景程式會讀這張表，照順序把事件送到 Event Hub，送成功才標記已送；失敗的話留著，等待時間逐次加長再重試。API 開好幾個副本時，用 SQL Server 的鎖（`sp_getapplock`）讓同一時間只有一個副本在送，順序才不會亂；那個副本掛了，鎖會自動放開，換別台接手。
+**事件不會掉：outbox**：以前「存資料」和「送事件」是分開的兩步，中間訊息佇列剛好斷線的話，單子改了、事件卻沒了。現在事件會跟資料在同一個 transaction 寫進 `OutboxMessages` 表，要嘛都存進去，要嘛都沒存。API 裡的背景程式會讀這張表，照順序把事件送到 Service Bus，送成功才標記已送；失敗的話留著，等待時間逐次加長再重試。API 開好幾個副本時，用 SQL Server 的鎖（`sp_getapplock`）讓同一時間只有一個副本在送，順序才不會亂；那個副本掛了，鎖會自動放開，換別台接手。
 
-outbox 有可能把同一個事件送兩次：送出去之後、標記已送之前程式剛好掛了。所以每個事件都帶一個 `EventId`，接收端要跳過處理過的 ID。Event Hub 本身也是「至少送到一次」。
+outbox 有可能把同一個事件送兩次：送出去之後、標記已送之前程式剛好掛了。每個事件都帶一個 `EventId`，重複的會被兩道關卡擋下：
+
+- **Service Bus 的重複偵測**：topic 在一小時內看過同一個 `MessageId`（就是 `EventId`），就直接丟掉。
+- **Notifier 自己**：每筆通知用 `EventId` 當主鍵存起來，第二次寫不進去。Service Bus 也是「至少送到一次」，接收端在確認收到之前掛掉，同一則訊息會再送一次。所以處理兩次的結果要跟一次一樣（idempotent），開兩個 Notifier 副本也一樣。
+
+**訊息佇列：Service Bus**：API 送到 topic `incident-events`，Notifier 從自己的 subscription `notifier` 收。每則訊息的 session 就是單號，同一張單的事件會照順序、一次只給一個接收者處理；不同的單可以同時處理。Notifier 看不懂的訊息會直接放進 dead-letter 佇列；一直處理失敗的，試 10 次後也會放進去，不會卡住後面的訊息。以前用的 Event Hub 比較適合大量的遙測資料，例如機台每秒的溫度；這些業務事件每一筆都要處理到，Service Bus 比較合適。
 
 **重送不會變兩張單**：呼叫端不確定 `POST /incidents` 有沒有成功時（逾時、斷線），可以帶同一個 `Idempotency-Key` header 再送一次。API 會回傳第一次建立的那張單，加上 `Idempotent-Replayed: true`，不會再開一張。key 保留 24 小時；同一個 key 拿來送不同內容會回 422。
 
@@ -186,7 +193,7 @@ workflow 裡用到的 action 都鎖在完整的 commit SHA，不用 `v4` 這種 
 
 CI 裡的 `Kubernetes (kind)` job 會用 [kind](https://kind.sigs.k8s.io/)（在 Docker 裡跑的 Kubernetes）在 GitHub 的機器上開一個叢集，把兩個 image 載進去，把資料庫密碼和連線字串建成 Secret，再套用設定。kind 的 overlay 會多開一個 SQL Server Pod；正式環境則是用雲端託管的資料庫。接著等 migration Job 做完、部署完成，再透過 Service 跑 smoke test，並確認跑起來的版本等於這次的 commit SHA。失敗時會印出 Pod、事件和 log。
 
-`incidents` 這個 namespace 用的是 `restricted` 等級，也就是 Kubernetes 內建最嚴格的 Pod 安全規定，不符合的 Pod 會直接被拒絕。所以每個 container 都要：不用 root 跑、禁止提升權限、拿掉所有 Linux capabilities、用預設的 seccomp 設定、根目錄唯讀（只有 `/tmp` 可寫）。只有 SQL Server 例外，它要寫資料檔，所以根目錄不是唯讀。API 開 2 份；Notifier 的通知清單還存在記憶體，所以先開 1 份。
+`incidents` 這個 namespace 用的是 `restricted` 等級，也就是 Kubernetes 內建最嚴格的 Pod 安全規定，不符合的 Pod 會直接被拒絕。所以每個 container 都要：不用 root 跑、禁止提升權限、拿掉所有 Linux capabilities、用預設的 seccomp 設定、根目錄唯讀（只有 `/tmp` 可寫）。只有 SQL Server 例外，它要寫資料檔，所以根目錄不是唯讀。API 和 Notifier 各開 2 份。
 
 在本機試（需要 Docker、kind、kubectl）：
 
@@ -218,7 +225,7 @@ Azure 這邊分成兩層，由不同的人負責：
 平台層設定了這些：
 
 - **每個環境各自的部署身分**：dev 和 prod 各有一個 GitHub OIDC 身分，只信任自己那個 GitHub Environment 發出的 token，權限也只在自己的 Resource Group 裡。dev 的 pipeline 出問題，碰不到 prod。
-- **指派角色有限制**：CD 要幫服務的 Managed Identity 開 Event Hub、Storage、Application Insights 的權限，所以部署身分有「Role Based Access Control Administrator」。但加了 ABAC 條件：只能指派那幾個資料存取角色，而且只能給 Managed Identity。就算 pipeline 被入侵，也沒辦法把 Owner 給別人。
+- **指派角色有限制**：CD 要幫服務的 Managed Identity 開 Service Bus、Application Insights 的權限，所以部署身分有「Role Based Access Control Administrator」。但加了 ABAC 條件：只能指派那幾個資料存取角色，而且只能給 Managed Identity。就算 pipeline 被入侵，也沒辦法把 Owner 給別人。
 - **Azure Policy（Deny）**：以下情況會直接被拒絕部署：
   - SQL 開了密碼登入
   - Storage 開了金鑰存取
@@ -248,9 +255,9 @@ Azure 這邊分成兩層，由不同的人負責：
 1. 基礎設施，這時 API 還在跑舊版本。包括：
    - Azure SQL
    - 每個服務各一個 user-assigned Managed Identity，另外一個給 migration 用
-   - 這些身分的權限、Event Hub、監控
-   - migration Job
-2. 執行 migration Job：一個跑 `Incidents.Api migrate` 的 Container Apps Job。它的身分是 SQL 的 Entra 管理員，會更新資料表，並把 API 的身分建成資料庫使用者，只給讀寫權限。
+   - 這些身分的權限、Service Bus、監控
+   - 兩個 migration Job
+2. 執行兩個 migration Job：用各服務自己的 image 跑 `migrate` 的 Container Apps Job。它們的身分是 SQL 的 Entra 管理員，各自更新自己服務的資料表，並把那個服務的身分建成資料庫使用者，只給讀寫權限。
 3. 部署新版本的 API 和 Notifier，然後檢查：
    - 新 revision 已經 ready
    - 跑的是新版本
@@ -263,7 +270,7 @@ Azure 這邊分成兩層，由不同的人負責：
 **Azure SQL 免費方案**：每個資料庫每月免費 100,000 vCore 秒和 32 GB。免費額度用完時，資料庫會暫停到下個月，不會開始收費。API 的 readiness 每 5 秒檢查一次資料庫，資料庫會一直醒著，所以連續開著大約兩三天就會用完。正式環境會用付費的方案。另外，SQL 目前用公開端點、只允許 Azure 內部的服務連線。正式環境會改用 Private Endpoint，但 Container Apps 環境要先放進 VNet 才能做到。
 
 
-區域：dev 在 `eastasia`，prod 在 `southeastasia`（跑平台腳本時可以用 `DEV_LOCATION` / `PROD_LOCATION` 改）。免費試用的訂用帳戶整個只能有 1 個 Container Apps 環境。repo variable `SHARE_CONTAINERAPPS_ENV=true` 時，prod 的兩個服務會跑在 dev 的環境裡；SQL、Event Hub、Storage、監控、APIM、身分這些仍然各自分開。平台腳本只多給 prod 的部署身分一個權限：一個自訂角色，只能「讀取」和「加入」dev 的環境。這樣 prod 的容器 console log 會進到 dev 的 Log Analytics，但追蹤資料還是進 prod 的 Application Insights。一般付費的訂用帳戶不要設這個變數，每個環境就會各自建立。可選：在 `infra/main.*.bicepparam` 的 `alertEmail` 填信箱，就會建立「5 分鐘內失敗請求太多就寄信」的告警。
+區域：dev 在 `eastasia`，prod 在 `southeastasia`（跑平台腳本時可以用 `DEV_LOCATION` / `PROD_LOCATION` 改）。免費試用的訂用帳戶整個只能有 1 個 Container Apps 環境。repo variable `SHARE_CONTAINERAPPS_ENV=true` 時，prod 的兩個服務會跑在 dev 的環境裡；SQL、Service Bus、監控、APIM、身分這些仍然各自分開。平台腳本只多給 prod 的部署身分一個權限：一個自訂角色，只能「讀取」和「加入」dev 的環境。這樣 prod 的容器 console log 會進到 dev 的 Log Analytics，但追蹤資料還是進 prod 的 Application Insights。一般付費的訂用帳戶不要設這個變數，每個環境就會各自建立。可選：在 `infra/main.*.bicepparam` 的 `alertEmail` 填信箱，就會建立「5 分鐘內失敗請求太多就寄信」的告警。
 
 ## 目前進度
 
@@ -279,12 +286,12 @@ Azure 這邊分成兩層，由不同的人負責：
 | Docker image build、非 root 檢查、推到 GHCR | GitHub Actions 上通過（container 用 UID 1654 執行、`/health` 正常、版本號 = commit SHA） |
 | 用 OIDC 部署到 Azure | 完成。每次合併 dev 都自動部署；prod 會停下來等人同意，同意後才部署 |
 | APIM | 不帶 key → 401；帶 key → 200；連打 15 次，大約第 9 次開始回 429（Consumption 方案的計數是大約值，中間還夾了一次 200） |
-| Event Hub 事件流 | 每次狀態改變，Notifier 都有收到 |
-| Notifier 關掉再打開 | 關機期間送出的事件，重開後都補收到了（它會從上次的 checkpoint 接著讀） |
+| Event Hub 事件流（換成 Service Bus 之前） | 每次狀態改變，Notifier 都有收到 |
+| Notifier 關掉再打開（Event Hub） | 關機期間送出的事件，重開後都補收到了（它會從上次的 checkpoint 接著讀） |
 | 退版方法 1：切 revision | 19 秒（`scripts/rollback-revision.sh dev`） |
 | 退版方法 2：`git revert` | 從開始 revert 到 dev 跑修好的版本共 9 分 46 秒：revert PR 的 CI 約 1.5 分、等 `main` 的 CI 約 1.5 分、CD 約 6.5 分 |
 | 有問題的基礎設施設定 | 健康檢查路徑寫錯：CI 會過（測試沒涵蓋 Bicep），但 CD 停在 dev，因為新 revision 一直沒 ready。prod 沒被動到，使用者一直拿到上一個好版本 |
-| 監控 | `errors-per-hour.kql`、`trace-one-incident.kql` 都查得到資料。一條 trace 串起 API 請求 → 送進 Event Hub → Notifier 處理 → 寫 checkpoint |
+| 監控 | `errors-per-hour.kql`、`trace-one-incident.kql` 都查得到資料。一條 trace 串起 API 請求 → 送進 Event Hub → Notifier 處理 → 寫 checkpoint（加 outbox 和換 Service Bus 之前） |
 | 錯誤告警信 | 還沒設定（`alertEmail` 是空的） |
 
 ## 第一次真的部署學到的事
@@ -300,6 +307,5 @@ Azure 這邊分成兩層，由不同的人負責：
 
 ## 已知限制
 
-- Notifier 還不會跳過重複的 `EventId`，通知清單也還存在記憶體。
 - Notifier 開對外連線只是為了展示 `/notifications`。
 - APIM 的 `rate-limit` policy 和各 tier 支援的功能會變動，要用之前先看 Azure 官方文件。

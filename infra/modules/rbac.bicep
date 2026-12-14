@@ -2,59 +2,48 @@
 // 部署身分只被允許指派這幾種角色（見 infra/platform/rg-access.bicep 的 ABAC 條件）。
 param apiPrincipalId string
 param notifierPrincipalId string
-param eventHubNamespaceName string
-param checkpointStorageAccountName string
+param serviceBusNamespaceName string
+param topicName string
 param appInsightsName string
 
 var roles = {
-  eventHubsDataSender: '2b629674-e913-4c01-ae53-ef4638d8f975'
-  eventHubsDataReceiver: 'a638d3c7-ab3a-418d-83e6-5f17a39d4fde'
-  storageBlobDataContributor: 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+  serviceBusDataSender: '69a216fc-b8fb-44d8-bc22-1f3c2cd27a39'
+  serviceBusDataReceiver: '4f6d3b9b-027b-4f4c-9142-0e5a2a2247e0'
   monitoringMetricsPublisher: '3913510d-42f4-4e42-8a64-420c390055eb'
 }
 
-resource ehNamespace 'Microsoft.EventHub/namespaces@2024-01-01' existing = {
-  name: eventHubNamespaceName
+resource namespace 'Microsoft.ServiceBus/namespaces@2024-01-01' existing = {
+  name: serviceBusNamespaceName
 }
 
-resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
-  name: checkpointStorageAccountName
+resource topic 'Microsoft.ServiceBus/namespaces/topics@2024-01-01' existing = {
+  parent: namespace
+  name: topicName
 }
 
 resource appInsights 'Microsoft.Insights/components@2020-02-02' existing = {
   name: appInsightsName
 }
 
-// API 只能「送」事件
-resource apiSendsEvents 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(ehNamespace.id, apiPrincipalId, roles.eventHubsDataSender)
-  scope: ehNamespace
+// API 只能往這個 topic「送」
+resource apiSends 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(topic.id, apiPrincipalId, roles.serviceBusDataSender)
+  scope: topic
   properties: {
     principalId: apiPrincipalId
     principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.eventHubsDataSender)
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.serviceBusDataSender)
   }
 }
 
-// Notifier 只能「收」事件
-resource notifierReceivesEvents 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(ehNamespace.id, notifierPrincipalId, roles.eventHubsDataReceiver)
-  scope: ehNamespace
+// Notifier 只能從這個 topic「收」
+resource notifierReceives 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(topic.id, notifierPrincipalId, roles.serviceBusDataReceiver)
+  scope: topic
   properties: {
     principalId: notifierPrincipalId
     principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.eventHubsDataReceiver)
-  }
-}
-
-// Notifier 要把讀取進度寫進 Blob
-resource notifierWritesCheckpoints 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(storage.id, notifierPrincipalId, roles.storageBlobDataContributor)
-  scope: storage
-  properties: {
-    principalId: notifierPrincipalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.storageBlobDataContributor)
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', roles.serviceBusDataReceiver)
   }
 }
 

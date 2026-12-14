@@ -38,13 +38,16 @@ resource allowAzureServices 'Microsoft.Sql/servers/firewallRules@2023-08-01' = {
   }
 }
 
-// Serverless + 免費方案：每個資料庫每月 100,000 vCore 秒、32 GB。
+// Serverless + 免費方案：每個資料庫每月 100,000 vCore 秒、32 GB（一個訂用帳戶最多 10 個免費資料庫）。
 // 用完就自動暫停到下個月（AutoPause），不會開始計費。
 // 注意：API 的 readiness 每 5 秒檢查一次資料庫，資料庫會一直醒著，免費額度大約兩三天會用完。
 // 正式環境會用固定規格（provisioned）或付費的 serverless，這裡只是為了不花錢。
-resource database 'Microsoft.Sql/servers/databases@2023-08-01' = {
+@description('每個服務一個資料庫，彼此不讀對方的表')
+param databaseNames array = ['incidents', 'notifier']
+
+resource databases 'Microsoft.Sql/servers/databases@2023-08-01' = [for name in databaseNames: {
   parent: server
-  name: 'incidents'
+  name: name
   location: location
   tags: tags
   sku: {
@@ -62,8 +65,8 @@ resource database 'Microsoft.Sql/servers/databases@2023-08-01' = {
     // 本機備援就好（跨區備援要另外付費）；還原到任一時間點的備份是內建的，預設保留 7 天
     requestedBackupStorageRedundancy: 'Local'
   }
-}
+}]
 
 output serverName string = server.name
 output serverFqdn string = server.properties.fullyQualifiedDomainName
-output databaseName string = database.name
+output databaseNames array = [for (name, i) in databaseNames: databases[i].name]
