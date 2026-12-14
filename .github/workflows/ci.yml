@@ -268,15 +268,16 @@ jobs:
           echo "::add-mask::$pw"
           kubectl create namespace incidents
           kubectl -n incidents create secret generic incident-sql --from-literal=sa-password="$pw"
-          kubectl -n incidents create secret generic incident-db             --from-literal=connection-string="Server=incident-sql;Database=incidents;User Id=sa;Password=$pw;TrustServerCertificate=True"
+          kubectl -n incidents create secret generic incident-db             --from-literal=connection-string="Server=incident-sql;Database=incidents;User Id=sa;Password=$pw;TrustServerCertificate=True"             --from-literal=notifier-connection-string="Server=incident-sql;Database=notifier;User Id=sa;Password=$pw;TrustServerCertificate=True"
 
       - name: Deploy
         run: |
           kubectl apply -k k8s/overlays/kind
           kubectl -n incidents rollout status deployment/incident-sql --timeout=300s
           # 等 migration Job 做完（SQL Server 剛開機時 Job 會失敗重試幾次）
-          kubectl -n incidents wait --for=condition=complete job/incident-db-migrate --timeout=300s
-          kubectl -n incidents logs job/incident-db-migrate | tail -3
+          kubectl -n incidents wait --for=condition=complete job/incident-db-migrate job/incident-notifier-db-migrate --timeout=300s
+          kubectl -n incidents logs job/incident-db-migrate | tail -2
+          kubectl -n incidents logs job/incident-notifier-db-migrate | tail -2
           kubectl -n incidents rollout status deployment/incident-api --timeout=180s
           kubectl -n incidents rollout status deployment/incident-notifier --timeout=180s
 
@@ -296,7 +297,8 @@ jobs:
         run: |
           kubectl -n incidents port-forward svc/incident-notifier 5081:80 > /tmp/port-forward-notifier.log 2>&1 &
           for i in $(seq 1 30); do curl -sf http://localhost:5081/health && break; sleep 1; done
-          curl -sf http://localhost:5081/health
+          curl -sf http://localhost:5081/health/ready
+          curl -s http://localhost:5081/ | grep -q '"storage":"SqlServer"' || { echo "::error::Notifier is not using SQL Server"; exit 1; }
 
       - name: Dump cluster state
         if: failure()
@@ -307,5 +309,6 @@ jobs:
           kubectl -n incidents logs deployment/incident-api --all-containers || true
           kubectl -n incidents logs deployment/incident-notifier --all-containers || true
           kubectl -n incidents logs job/incident-db-migrate || true
+          kubectl -n incidents logs job/incident-notifier-db-migrate || true
           kubectl -n incidents logs deployment/incident-sql --tail=50 || true
           cat /tmp/port-forward*.log || true

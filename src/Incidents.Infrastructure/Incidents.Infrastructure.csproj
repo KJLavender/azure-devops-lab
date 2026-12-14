@@ -3,12 +3,12 @@
   <ItemGroup>
     <ProjectReference Include="..\Incidents.Application\Incidents.Application.csproj" />
     <ProjectReference Include="..\Incidents.Contracts\Incidents.Contracts.csproj" />
+    <ProjectReference Include="..\Incidents.Database\Incidents.Database.csproj" />
   </ItemGroup>
 
   <ItemGroup>
     <PackageReference Include="Azure.Identity" Version="1.21.0" />
-    <PackageReference Include="Azure.Messaging.EventHubs" Version="5.12.2" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.SqlServer" Version="10.0.16" />
+    <PackageReference Include="Azure.Messaging.ServiceBus" Version="7.21.0" />
     <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.16">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>

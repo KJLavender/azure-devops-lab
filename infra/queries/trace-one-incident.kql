@@ -1,5 +1,5 @@
-// 找最近一筆 POST /incidents，把同一個 OperationId 底下的請求、相依呼叫（Event Hub）、
-// 和 Notifier 端的處理串成一條時間軸。
+// 找最近一筆 POST /incidents，把同一個 OperationId 底下的請求、相依呼叫（SQL、Service Bus）、
+// 和 Notifier 端的處理串成一條時間軸。outbox 會把建立事件時的 trace ID 存起來，背景送出時接回同一條。
 let op = toscalar(
     AppRequests
     | where Name has "POST" and Url has "/incidents"

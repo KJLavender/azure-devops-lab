@@ -5,8 +5,8 @@ metadata:
   labels:
     app: incident-notifier
 spec:
-  # 資料存在記憶體，開兩份會各自有一份資料，所以先固定 1 份
-  replicas: 1
+  # 處理過的事件記在資料庫，開兩份也不會重複通知（Service Bus 的 session 會把不同的單分給不同的 replica）
+  replicas: 2
   selector:
     matchLabels:
       app: incident-notifier
@@ -26,6 +26,10 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+          env:
+            - name: ConnectionStrings__Notifier
+              valueFrom:
+                secretKeyRef: { name: incident-db, key: notifier-connection-string }
           resources:
             requests:
               cpu: 250m
@@ -44,7 +48,7 @@ spec:
             periodSeconds: 2
             failureThreshold: 30
           readinessProbe:
-            httpGet: { path: /health, port: http }
+            httpGet: { path: /health/ready, port: http }
             periodSeconds: 5
           livenessProbe:
             httpGet: { path: /health, port: http }

@@ -3,6 +3,7 @@
     <Project Path="src/Incidents.Api/Incidents.Api.csproj" />
     <Project Path="src/Incidents.Application/Incidents.Application.csproj" />
     <Project Path="src/Incidents.Contracts/Incidents.Contracts.csproj" />
+    <Project Path="src/Incidents.Database/Incidents.Database.csproj" />
     <Project Path="src/Incidents.Domain/Incidents.Domain.csproj" />
     <Project Path="src/Incidents.Infrastructure/Incidents.Infrastructure.csproj" />
     <Project Path="src/Incidents.Mcp/Incidents.Mcp.csproj" />

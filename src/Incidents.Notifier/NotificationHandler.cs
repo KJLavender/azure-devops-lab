@@ -1,23 +1,25 @@
-using System.Collections.Concurrent;
 using Incidents.Contracts;
+using Incidents.Notifier.Data;
 
 namespace Incidents.Notifier;
 
-public sealed record Notification(Guid IncidentId, string Message, DateTimeOffset OccurredAt, DateTimeOffset ReceivedAt);
+public enum HandleResult
+{
+    /// <summary>新的事件，已經記下通知。</summary>
+    Recorded,
+    /// <summary>這個事件處理過了（重送），什麼都不做。</summary>
+    Duplicate,
+    /// <summary>看不懂的訊息。重試也沒用，要送進 dead-letter 給人看。</summary>
+    Invalid,
+}
 
 /// <summary>
-/// 收到一筆事件就產生一筆通知紀錄（先寫 log + 記在記憶體）。
-/// 這裡不碰 Event Hub，所以可以直接寫單元測試。
+/// 收到一筆事件就產生一筆通知紀錄。這裡不碰 Service Bus，所以可以直接寫單元測試。
+/// 訊息「至少送到一次」，同一個事件可能收到兩次，所以用 EventId 去重：處理兩次的結果跟一次一樣（idempotent）。
 /// </summary>
-public sealed class NotificationHandler(ILogger<NotificationHandler> logger, TimeProvider clock)
+public sealed class NotificationHandler(INotificationStore store, ILogger<NotificationHandler> logger, TimeProvider clock)
 {
-    private readonly ConcurrentQueue<Notification> _recent = new();
-    private const int MaxRecent = 100;
-
-    public IReadOnlyList<Notification> Recent => _recent.Reverse().ToList();
-
-    /// <returns>成功處理回 true；看不懂的訊息回 false（會記 log 後略過）。</returns>
-    public bool Handle(string body)
+    public async Task<HandleResult> HandleAsync(string body, CancellationToken ct = default)
     {
         IncidentStatusChangedMessage? msg;
         try
@@ -32,16 +34,21 @@ public sealed class NotificationHandler(ILogger<NotificationHandler> logger, Tim
         if (msg is null || string.IsNullOrWhiteSpace(msg.ToStatus))
         {
             logger.LogWarning("Skipped an event that could not be parsed: {Body}", body);
-            return false;
+            return HandleResult.Invalid;
         }
 
+        // 舊版送出的訊息沒有 EventId：給它一個新的，這種訊息沒辦法去重
+        var eventId = msg.EventId == Guid.Empty ? Guid.NewGuid() : msg.EventId;
         var text = $"異常 {msg.IncidentId} 狀態：{msg.FromStatus ?? "(新建)"} → {msg.ToStatus}";
-        var notification = new Notification(msg.IncidentId, text, msg.OccurredAt, clock.GetUtcNow());
+        var notification = new Notification(eventId, msg.IncidentId, text, msg.OccurredAt, clock.GetUtcNow());
 
-        _recent.Enqueue(notification);
-        while (_recent.Count > MaxRecent && _recent.TryDequeue(out _)) { }
+        if (!await store.TryAddAsync(notification, ct))
+        {
+            logger.LogInformation("Skipped duplicate event {EventId}", eventId);
+            return HandleResult.Duplicate;
+        }
 
         logger.LogInformation("Notification: {Message}", text);
-        return true;
+        return HandleResult.Recorded;
     }
 }
