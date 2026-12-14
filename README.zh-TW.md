@@ -124,10 +124,10 @@ log 都寫到 stderr，因為 stdout 是用來傳 MCP 訊息的。
 ## 自動化流程
 
 **CI**（`ci.yml`），每個 PR 和 `main` 都會跑：
-restore → build → 測試 → 把 API 跑起來做 smoke test → build 兩個 image → 檢查 container 不是用 root 跑、`/health` 有回應 → 把兩個 image 部署到臨時的 Kubernetes 叢集，在那邊再跑一次 smoke test（見下方）。如果是 `main`，再把 image 推到 GitHub Container Registry（GHCR），tag 用 commit SHA。
+restore → build → 測試 → 把 API 跑起來做 smoke test → build 兩個 image → 檢查 container 不是用 root 跑、`/health` 有回應 → 掃 image 有沒有已知漏洞 → 把兩個 image 部署到臨時的 Kubernetes 叢集，在那邊再跑一次 smoke test（見下方）。如果是 `main`，再把 image 推到 GitHub Container Registry（GHCR），tag 用 commit SHA。
 
 **CD**（`cd.yml` + `deploy.yml`），`main` 的 CI 通過後：
-用 OIDC 登入 Azure → `what-if`（先列出會改什麼）→ 部署兩個服務 → 等到新 revision ready、`/health` 正常、跑的是新版本 → smoke test → 確認 Notifier 有收到事件 → 部署 APIM。`dev` 自動部署，`prod` 要有人在 GitHub Environments 按同意才會部署。
+確認兩個 image 都是這個 repo 的 CI 簽過章的 → 用 OIDC 登入 Azure → `what-if`（先列出會改什麼）→ 部署兩個服務 → 等到新 revision ready、`/health` 正常、跑的是新版本 → smoke test → 確認 Notifier 有收到事件 → 部署 APIM。`dev` 自動部署，`prod` 要有人在 GitHub Environments 按同意才會部署。
 
 APIM 故意放在最後：它會匯入 API 的 OpenAPI 文件，所以要等新版本真的在服務了才能跑。
 
@@ -138,6 +138,28 @@ APIM 故意放在最後：它會匯入 API 的 OpenAPI 文件，所以要等新�
 2. `git revert` 有問題的 commit，讓 CD 重新部署。
 
 練習的時候，手動跑 CD 並勾選 `force_health_fail`，會部署一個 `/health` 回 503 的版本，workflow 應該會在檢查新 revision 是否 ready 那一步失敗。
+
+## 資安檢查
+
+下面這些在每個 PR 都會跑，沒過就不能合併。
+
+- **CodeQL**（`security.yml`）：讀 C# 程式碼和 workflow 檔，找資安問題，例如使用者輸入的內容直接被寫進 log 或 shell 指令。
+- **Dependency review**（`security.yml`）：PR 新加或升級的套件，如果有已知的高風險或嚴重漏洞，或是 GPL/AGPL 授權，就擋下來。
+- **NuGet audit**：`dotnet restore` 時會用漏洞資料庫檢查每個套件，連間接用到的也算。這個專案把警告當成錯誤，所以有漏洞的套件會讓 build 失敗。
+- **Trivy**（`ci.yml`）：掃每個 image。所有結果都上傳到 repo 的 Security 分頁；有修補版本的高風險或嚴重漏洞會讓 build 失敗。在這裡沒辦法被利用的漏洞，可以寫進 `.trivyignore.yaml`，但要寫理由和到期日。過了到期日 build 會再次失敗，逼人重新檢查一次。
+- **Dependabot**：每週替 NuGet 套件、GitHub Actions 和 .NET base image 的新版本開 PR。已知漏洞的修補一公布就會馬上開。
+- **Secret scanning**：開了 push protection，push 的內容裡如果有看起來像金鑰或 token 的東西，會直接被拒絕。
+
+image 本身還有兩層保護：
+
+- 執行用的 image 是 .NET 的「chiseled」版本：沒有 shell、沒有套件管理器、也沒有 setuid 程式。跟完整版比，要修補的套件比較少，攻擊者能利用的東西也比較少。
+- 從 `main` 推出去的每個 image 都附上 SBOM（image 裡所有套件的清單），和一份簽過章的來源證明（provenance），寫明是哪個 repo、哪個 workflow、哪個 commit build 出來的。兩者都用 Sigstore 的短期憑證簽，不用保管私鑰。CD 部署前會跑 `gh attestation verify`，不是這個 repo 的 CI build 的 image 一律不部署。你也可以自己驗：
+
+```bash
+gh attestation verify oci://ghcr.io/kjlavender/incident-api:<sha> --repo KJLavender/azure-devops-lab
+```
+
+workflow 裡用到的 action 都鎖在完整的 commit SHA，不用 `v4` 這種 tag，因為 tag 可以被改成指向別的程式碼。這些 SHA 由 Dependabot 負責更新。
 
 ## Kubernetes（kind）
 

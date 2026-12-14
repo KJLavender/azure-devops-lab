@@ -124,10 +124,10 @@ Errors: bad input or broken JSON → 400, unknown id → 404, wrong status order
 ## Pipeline
 
 **CI** (`ci.yml`), on every PR and on `main`:
-restore → build → test → start the API and run the smoke test → build both images → check the container runs as non-root and `/health` answers → deploy both images to a throwaway Kubernetes cluster and run the smoke test there (see below). On `main` the images are also pushed to GitHub Container Registry (GHCR), tagged with the commit SHA.
+restore → build → test → start the API and run the smoke test → build both images → check the container runs as non-root and `/health` answers → scan the images for known vulnerabilities → deploy both images to a throwaway Kubernetes cluster and run the smoke test there (see below). On `main` the images are also pushed to GitHub Container Registry (GHCR), tagged with the commit SHA.
 
 **CD** (`cd.yml` + `deploy.yml`), after CI passes on `main`:
-log in to Azure with OIDC → `what-if` (show what will change) → deploy the apps → wait until the new revision is ready, `/health` is OK and the running version is the new commit → smoke test → check the Notifier got the events → deploy APIM. `dev` deploys automatically. `prod` waits for a person to approve it in GitHub Environments.
+check both images were signed by this repo's CI → log in to Azure with OIDC → `what-if` (show what will change) → deploy the apps → wait until the new revision is ready, `/health` is OK and the running version is the new commit → smoke test → check the Notifier got the events → deploy APIM. `dev` deploys automatically. `prod` waits for a person to approve it in GitHub Environments.
 
 APIM goes last on purpose: it imports the API's OpenAPI document, so it must only run once the new version is really serving.
 
@@ -138,6 +138,28 @@ APIM goes last on purpose: it imports the API's OpenAPI document, so it must onl
 2. `git revert` the bad commit and let CD deploy again.
 
 To practice, run CD manually with `force_health_fail = true`. That deploys a version whose `/health` returns 503, and the workflow should fail at the readiness check.
+
+## Security checks
+
+These run on every PR. A failing check blocks the merge.
+
+- **CodeQL** (`security.yml`) reads the C# code and the workflow files and looks for security bugs, such as user input ending up in a log line or a shell command.
+- **Dependency review** (`security.yml`) blocks a PR that adds or upgrades a package with a known high or critical vulnerability, or with a GPL/AGPL license.
+- **NuGet audit**: `dotnet restore` checks every package, including indirect ones, against the advisory database. Warnings are treated as errors, so a vulnerable package fails the build.
+- **Trivy** (`ci.yml`) scans each image. All findings go to the repo's Security tab. The build fails on high or critical issues that already have a fix. An issue that can't be exploited here can be listed in `.trivyignore.yaml` with a reason and an expiry date. After that date the build fails again, so someone has to look at it again.
+- **Dependabot** opens PRs each week for new versions of NuGet packages, GitHub Actions and the .NET base images. Fixes for known vulnerabilities come as soon as they are published.
+- **Secret scanning** with push protection rejects a push that contains something that looks like a key or token.
+
+Two more things protect the images themselves:
+
+- The runtime image is the "chiseled" .NET image. It has no shell, no package manager and no setuid programs. Compared with the full image it has fewer packages to patch and less for an attacker to use.
+- Each image pushed from `main` gets an SBOM (a list of every package inside it) and a signed provenance record that says which repo, workflow and commit built it. Both are signed with a short-lived Sigstore certificate, so there is no private key to keep. Before deploying, CD runs `gh attestation verify` and refuses any image this repo's CI didn't build. You can check an image yourself:
+
+```bash
+gh attestation verify oci://ghcr.io/kjlavender/incident-api:<sha> --repo KJLavender/azure-devops-lab
+```
+
+All actions in the workflows are pinned to a full commit SHA instead of a tag like `v4`, because a tag can be moved to different code. Dependabot updates the pins.
 
 ## Kubernetes (kind)
 

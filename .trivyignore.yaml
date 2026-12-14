@@ -1,0 +1,11 @@
+# Trivy 漏洞例外清單。
+# 規則：每一筆都要寫清楚為什麼不能被利用，而且一定要有到期日。
+# 到期後 CI 會重新擋下來，逼我們再檢查一次（通常那時 base image 已經修好，直接刪掉這筆）。
+vulnerabilities:
+  - id: CVE-2026-136270
+    statement: >-
+      glibc 的提權漏洞，要透過 setuid 程式（AT_SECURE）才能利用。
+      chiseled image 裡沒有任何 setuid 程式，也沒有 shell，容器用非 root 執行，
+      K8s 還設了 allowPrivilegeEscalation: false。Ubuntu 已出修補版，等 Microsoft 重新 build base image。
+      2026-12-14 檢查。
+    expired_at: 2027-01-31

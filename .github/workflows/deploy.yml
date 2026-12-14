@@ -19,6 +19,7 @@ on:
 permissions:
   id-token: write   # OIDC：跟 GitHub 要一張短期 token 去換 Azure 的登入
   contents: read
+  attestations: read   # 部署前驗 image 的簽章
 
 jobs:
   deploy:
@@ -31,7 +32,7 @@ jobs:
       # dev、prod 放不同區域：免費試用的訂用帳戶，每個區域只能有 1 個 Container Apps 環境
       LOCATION: ${{ inputs.environment == 'prod' && (vars.AZURE_LOCATION_PROD || 'southeastasia') || (vars.AZURE_LOCATION || 'eastasia') }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.image_tag }}
 
@@ -42,9 +43,18 @@ jobs:
           echo "api=ghcr.io/$owner/incident-api:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
           echo "notifier=ghcr.io/$owner/incident-notifier:${{ inputs.image_tag }}" >> "$GITHUB_OUTPUT"
 
+      # 只部署這個 repo 的 CI 簽過章的 image：別人推到 GHCR 的、或在本機 build 的都會被擋下來
+      - name: Verify image signatures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for image in ${{ steps.img.outputs.api }} ${{ steps.img.outputs.notifier }}; do
+            gh attestation verify "oci://$image" --repo "$GITHUB_REPOSITORY"               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml"
+          done
+
       # 只有 client ID / tenant ID / subscription ID，沒有任何密碼
       - name: Azure login (OIDC)
-        uses: azure/login@v3
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
