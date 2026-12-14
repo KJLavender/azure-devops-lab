@@ -26,20 +26,53 @@ jobs:
         with:
           dotnet-version: "10.0.x"
 
+      # 先在背景開 SQL Server（下載 + 開機要一點時間），等一下的 smoke test 要用。
+      # 密碼每次隨機產生、存在 runner 的暫存資料夾，不寫在 workflow 裡。
+      - name: Start SQL Server (for the smoke test)
+        run: |
+          pw="Ci1-$(openssl rand -hex 16)"
+          echo "::add-mask::$pw"
+          printf '%s' "$pw" > "$RUNNER_TEMP/sql-password"
+          docker run -d --name sql -e ACCEPT_EULA=Y -e "MSSQL_SA_PASSWORD=$pw" -p 1433:1433             mcr.microsoft.com/mssql/server:2025-latest
+
       - name: Restore
         run: dotnet restore
 
       - name: Build
         run: dotnet build --no-restore -c Release
 
+      # 整合測試（Incidents.Infrastructure.Tests）會用 Testcontainers 自己開一個 SQL Server
       - name: Unit & integration tests
         run: dotnet test --no-build -c Release --logger trx --results-directory TestResults
 
-      - name: Smoke test (run the API and walk through the whole flow)
+      - name: Smoke test against SQL Server (and check the data survives a restart)
         run: |
-          dotnet run --project src/Incidents.Api --no-build -c Release --urls http://localhost:5080 &
-          for i in $(seq 1 30); do curl -sf http://localhost:5080/health && break; sleep 1; done
+          export ConnectionStrings__Incidents="Server=127.0.0.1,1433;Database=incidents;User Id=sa;Password=$(cat "$RUNNER_TEMP/sql-password");TrustServerCertificate=True"
+          dll=src/Incidents.Api/bin/Release/net10.0/Incidents.Api.dll
+          start_api() {
+            dotnet "$dll" --urls http://localhost:5080 > "$RUNNER_TEMP/api.log" 2>&1 &
+            api_pid=$!
+            for _ in $(seq 1 30); do curl -sf http://localhost:5080/health/ready > /dev/null && return 0; sleep 1; done
+            cat "$RUNNER_TEMP/api.log"; echo "::error::API did not become ready"; exit 1
+          }
+
+          # 1. 更新資料表。SQL Server 可能還在開機，失敗就等一下再試
+          for i in $(seq 1 20); do dotnet "$dll" migrate > "$RUNNER_TEMP/migrate.log" 2>&1 && break; sleep 3; done
+          tail -3 "$RUNNER_TEMP/migrate.log"
+          grep -q "database is up to date" "$RUNNER_TEMP/migrate.log" || { cat "$RUNNER_TEMP/migrate.log"; exit 1; }
+
+          # 2. 跑完整流程
+          start_api
+          curl -s http://localhost:5080/ | grep -q '"storage":"SqlServer"' || { echo "::error::API is not using SQL Server"; exit 1; }
           bash scripts/smoke-test.sh http://localhost:5080
+
+          # 3. 重開 API，資料要還在
+          kill "$api_pid"; wait "$api_pid" || true
+          start_api
+          count=$(curl -s http://localhost:5080/incidents | jq length)
+          echo "incidents after restart: $count"
+          [ "$count" -ge 1 ] || { echo "::error::data was lost after restarting the API"; exit 1; }
+          kill "$api_pid"
 
       - name: Upload test results
         if: always()
@@ -99,7 +132,8 @@ jobs:
           echo "image user = ${user:-<empty>}"
           case "$user" in ""|0|root|0:*|root:*) echo "::error::container runs as root"; exit 1 ;; esac
 
-          docker run -d --name app -p 8080:8080 "$IMAGE"
+          # 這裡只確認 image 本身能跑，所以用記憶體存資料（不設定的話正式環境模式會拒絕啟動）
+          docker run -d --name app -e Database__InMemory=true -p 8080:8080 "$IMAGE"
           for i in $(seq 1 30); do curl -sf http://localhost:8080/health && break; sleep 1; done
           curl -sf http://localhost:8080/health
           curl -s http://localhost:8080/
@@ -227,9 +261,22 @@ jobs:
           kind load docker-image ghcr.io/kjlavender/incident-api:ci --name incidents
           kind load docker-image ghcr.io/kjlavender/incident-notifier:ci --name incidents
 
+      # 密碼和連線字串放 Secret。每次隨機產生，不寫在 repo 裡
+      - name: Create secrets
+        run: |
+          pw="Ci1-$(openssl rand -hex 16)"
+          echo "::add-mask::$pw"
+          kubectl create namespace incidents
+          kubectl -n incidents create secret generic incident-sql --from-literal=sa-password="$pw"
+          kubectl -n incidents create secret generic incident-db             --from-literal=connection-string="Server=incident-sql;Database=incidents;User Id=sa;Password=$pw;TrustServerCertificate=True"
+
       - name: Deploy
         run: |
           kubectl apply -k k8s/overlays/kind
+          kubectl -n incidents rollout status deployment/incident-sql --timeout=300s
+          # 等 migration Job 做完（SQL Server 剛開機時 Job 會失敗重試幾次）
+          kubectl -n incidents wait --for=condition=complete job/incident-db-migrate --timeout=300s
+          kubectl -n incidents logs job/incident-db-migrate | tail -3
           kubectl -n incidents rollout status deployment/incident-api --timeout=180s
           kubectl -n incidents rollout status deployment/incident-notifier --timeout=180s
 
@@ -259,4 +306,6 @@ jobs:
           kubectl -n incidents describe pods || true
           kubectl -n incidents logs deployment/incident-api --all-containers || true
           kubectl -n incidents logs deployment/incident-notifier --all-containers || true
+          kubectl -n incidents logs job/incident-db-migrate || true
+          kubectl -n incidents logs deployment/incident-sql --tail=50 || true
           cat /tmp/port-forward*.log || true

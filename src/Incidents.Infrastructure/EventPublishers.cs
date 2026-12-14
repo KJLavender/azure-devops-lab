@@ -1,26 +1,18 @@
 using Azure.Identity;
 using Azure.Messaging.EventHubs;
 using Azure.Messaging.EventHubs.Producer;
-using Incidents.Application;
-using Incidents.Contracts;
-using Incidents.Domain;
+using Incidents.Infrastructure.Outbox;
 using Microsoft.Extensions.Logging;
 
 namespace Incidents.Infrastructure;
 
-internal static class EventMapping
-{
-    public static IncidentStatusChangedMessage ToMessage(this IncidentStatusChanged e) =>
-        new(e.IncidentId, e.From?.ToString(), e.To.ToString(), e.OccurredAt);
-}
-
 /// <summary>本機開發用：沒有 Event Hub 時，只把事件寫進 log。</summary>
 public sealed class LoggingEventPublisher(ILogger<LoggingEventPublisher> logger) : IEventPublisher
 {
-    public Task PublishAsync(IReadOnlyList<IncidentStatusChanged> events, CancellationToken ct)
+    public Task PublishAsync(IReadOnlyList<OutboxMessage> messages, CancellationToken ct)
     {
-        foreach (var e in events)
-            logger.LogInformation("Event (local only): {Json}", e.ToMessage().ToJson());
+        foreach (var m in messages)
+            logger.LogInformation("Event (local only): {Json}", m.Payload);
         return Task.CompletedTask;
     }
 }
@@ -41,18 +33,26 @@ public sealed class EventHubEventPublisher : IEventPublisher, IAsyncDisposable
         _logger = logger;
     }
 
-    public async Task PublishAsync(IReadOnlyList<IncidentStatusChanged> events, CancellationToken ct)
+    public async Task PublishAsync(IReadOnlyList<OutboxMessage> messages, CancellationToken ct)
     {
         // 同一個 Incident 用同一個 partition key，事件順序才不會亂。
-        foreach (var group in events.GroupBy(e => e.IncidentId))
+        // GroupBy 會保留原本的順序（outbox 的流水號）。
+        foreach (var group in messages.GroupBy(m => m.IncidentId))
         {
             using var batch = await _client.CreateBatchAsync(
                 new CreateBatchOptions { PartitionKey = group.Key.ToString() }, ct);
 
-            foreach (var e in group)
+            foreach (var m in group)
             {
-                var data = new EventData(e.ToMessage().ToJson()) { ContentType = "application/json" };
-                data.Properties["eventType"] = IncidentStatusChangedMessage.EventType;
+                var data = new EventData(m.Payload)
+                {
+                    ContentType = "application/json",
+                    MessageId = m.Id.ToString(),
+                };
+                data.Properties["eventType"] = m.Type;
+                // 接上建立事件時的 trace，Application Insights 才看得到完整的一條路徑
+                if (m.TraceParent is not null)
+                    data.Properties["Diagnostic-Id"] = m.TraceParent;
                 if (!batch.TryAdd(data))
                     throw new InvalidOperationException("事件太大，放不進同一個 batch。");
             }

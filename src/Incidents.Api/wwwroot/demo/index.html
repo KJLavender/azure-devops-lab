@@ -210,6 +210,7 @@
   <div class="chips">
     <span class="chip"><span id="health-dot" class="dot"></span><span id="health">檢查中…</span></span>
     <span class="chip">版本 <b id="version">-</b></span>
+    <span class="chip">資料 <b id="storage">-</b></span>
     <span class="chip">自動更新 <b>2 秒</b></span>
   </div>
 </header>
@@ -289,12 +290,12 @@
   }
 
   // ---------------- 呼叫 API ----------------
-  async function call(method, path, body, via) {
+  async function call(method, path, body, via, extraHeaders) {
     busy++;
     try {
       const res = await fetch(path, {
         method,
-        headers: body ? { "Content-Type": "application/json" } : {},
+        headers: { ...(body ? { "Content-Type": "application/json" } : {}), ...(extraHeaders || {}) },
         body: body ? JSON.stringify(body) : undefined
       });
       const text = await res.text();
@@ -306,7 +307,8 @@
         log({ method, path, status: res.status, message: why + detail, via });
         return null;
       }
-      log({ method, path, status: res.status, message: summary(method, path, data), via });
+      const replayed = res.headers.get("Idempotent-Replayed") ? "（重送，沿用原本那張單）" : "";
+      log({ method, path, status: res.status, message: summary(method, path, data) + replayed, via });
       return data;
     } catch (e) {
       log({ method, path, status: 0, message: "連不到 API：" + e.message, via });
@@ -388,12 +390,18 @@
 
   async function report(m) {
     m.reporting = true;
-    const t = m.temp.toFixed(1);
-    const created = await call("POST", "/incidents", {
-      title: `${m.id} ${m.name} 溫度過高`,
-      description: `${AUTO_PREFIX}：溫度 ${t}°C，超過門檻 ${THRESHOLD}°C`
-    }, "設備監控 " + m.id);
-    if (created) m.incidentId = created.id;
+    // 這次過熱固定用同一把 Idempotency-Key：網路斷線重送時，後端會回傳同一張單，不會開出兩張
+    m.reportKey = m.reportKey || `${m.id}-${Date.now()}`;
+    if (!m.report) {
+      const t = m.temp.toFixed(1);
+      m.report = {
+        title: `${m.id} ${m.name} 溫度過高`,
+        description: `${AUTO_PREFIX}：溫度 ${t}°C，超過門檻 ${THRESHOLD}°C`
+      };
+    }
+    const created = await call("POST", "/incidents", m.report, "設備監控 " + m.id,
+      { "Idempotency-Key": m.reportKey });
+    if (created) { m.incidentId = created.id; m.reportKey = null; m.report = null; }
     m.reporting = false;
   }
 
@@ -573,13 +581,16 @@
   // ---------------- 版本與健康狀態 ----------------
   async function status() {
     try {
-      const [h, v] = await Promise.all([fetch("/health"), fetch("/")]);
+      // /health/ready：程式活著、而且連得到資料庫
+      const [h, v] = await Promise.all([fetch("/health/ready"), fetch("/")]);
       const ok = h.ok;
       $("#health-dot").className = "dot " + (ok ? "ok" : "bad");
       $("#health").textContent = ok ? "API 正常" : `API 異常（${h.status}）`;
       const info = await v.json();
       $("#version").textContent = (info.version || "-").slice(0, 7);
       $("#version").title = info.version || "";
+      $("#storage").textContent = info.storage === "SqlServer" ? "SQL Server" : info.storage === "InMemory" ? "記憶體" : "-";
+      $("#storage").title = info.storage === "InMemory" ? "資料存在記憶體，API 重開就會清空（只給測試用）" : "資料存在資料庫，API 重開資料還在";
     } catch {
       $("#health-dot").className = "dot bad";
       $("#health").textContent = "API 連不上";

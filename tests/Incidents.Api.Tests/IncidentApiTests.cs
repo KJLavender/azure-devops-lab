@@ -1,7 +1,8 @@
 using System.Net;
 using System.Net.Http.Json;
 using Incidents.Application;
-using Incidents.Domain;
+using Incidents.Contracts;
+using Incidents.Infrastructure.Outbox;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
@@ -9,15 +10,20 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Incidents.Api.Tests;
 
-/// <summary>把發事件換成記錄在記憶體，方便檢查有沒有發出去。</summary>
+/// <summary>把發事件換成記錄在記憶體，方便檢查 outbox 有沒有把事件送出去。</summary>
 public sealed class RecordingPublisher : IEventPublisher
 {
-    public List<IncidentStatusChanged> Published { get; } = [];
+    private readonly List<IncidentStatusChangedMessage> _published = [];
 
-    public Task PublishAsync(IReadOnlyList<IncidentStatusChanged> events, CancellationToken ct)
+    public Task PublishAsync(IReadOnlyList<OutboxMessage> messages, CancellationToken ct)
     {
-        lock (Published) Published.AddRange(events);
+        lock (_published) _published.AddRange(messages.Select(m => IncidentStatusChangedMessage.FromJson(m.Payload)!));
         return Task.CompletedTask;
+    }
+
+    public List<IncidentStatusChangedMessage> For(Guid incidentId)
+    {
+        lock (_published) return _published.Where(m => m.IncidentId == incidentId).ToList();
     }
 }
 
@@ -95,13 +101,61 @@ public class IncidentApiTests(ApiFactory factory) : IClassFixture<ApiFactory>
         await _client.PostAsJsonAsync($"/incidents/{created.Id}/assign", new { assignee = "Alice" });
         await _client.PostAsJsonAsync($"/incidents/{created.Id}/resolve", new { resolution = "ok" });
 
-        List<IncidentStatusChanged> mine;
-        lock (factory.Publisher.Published)
-            mine = factory.Publisher.Published.Where(e => e.IncidentId == created.Id).ToList();
+        // 事件先寫進 outbox，再由背景程式送出，所以等一下
+        var mine = factory.Publisher.For(created.Id);
+        for (var i = 0; i < 50 && mine.Count < 3; i++)
+        {
+            await Task.Delay(100);
+            mine = factory.Publisher.For(created.Id);
+        }
 
-        Assert.Equal(
-            [IncidentStatus.Open, IncidentStatus.Assigned, IncidentStatus.Resolved],
-            mine.Select(e => e.To));
+        Assert.Equal(["Open", "Assigned", "Resolved"], mine.Select(e => e.ToStatus));
+        Assert.Equal(3, mine.Select(e => e.EventId).Distinct().Count());
+    }
+
+    [Fact]
+    public async Task Same_idempotency_key_returns_the_first_incident_instead_of_a_new_one()
+    {
+        var key = $"EQ-A3-{Guid.NewGuid()}";
+        var body = new { title = "EQ-A3 蝕刻機 溫度過高", description = "92°C" };
+
+        var first = await PostWithKeyAsync(key, body);
+        var retry = await PostWithKeyAsync(key, body);
+
+        Assert.Equal(HttpStatusCode.Created, first.StatusCode);
+        Assert.Equal(HttpStatusCode.Created, retry.StatusCode);
+        Assert.True(retry.Headers.Contains("Idempotent-Replayed"));
+        var a = await first.Content.ReadFromJsonAsync<IncidentDto>();
+        var b = await retry.Content.ReadFromJsonAsync<IncidentDto>();
+        Assert.Equal(a!.Id, b!.Id);
+        var all = await _client.GetFromJsonAsync<List<IncidentDto>>("/incidents");
+        Assert.Single(all!, i => i.Id == a.Id);
+    }
+
+    [Fact]
+    public async Task Reusing_an_idempotency_key_for_different_content_returns_422()
+    {
+        var key = $"key-{Guid.NewGuid()}";
+        await PostWithKeyAsync(key, new { title = "EQ-A3 溫度過高", description = "" });
+
+        var res = await PostWithKeyAsync(key, new { title = "EQ-B7 溫度過高", description = "" });
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, res.StatusCode);
+    }
+
+    [Fact]
+    public async Task Ready_check_and_root_show_the_storage()
+    {
+        Assert.Equal(HttpStatusCode.OK, (await _client.GetAsync("/health/ready")).StatusCode);
+        var root = await _client.GetStringAsync("/");
+        Assert.Contains("\"storage\":\"InMemory\"", root);
+    }
+
+    private Task<HttpResponseMessage> PostWithKeyAsync(string key, object body)
+    {
+        var req = new HttpRequestMessage(HttpMethod.Post, "/incidents") { Content = JsonContent.Create(body) };
+        req.Headers.Add("Idempotency-Key", key);
+        return _client.SendAsync(req);
     }
 
     [Fact]

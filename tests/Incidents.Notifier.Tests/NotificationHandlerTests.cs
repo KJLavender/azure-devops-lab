@@ -16,7 +16,7 @@ public class NotificationHandlerTests
     {
         var handler = NewHandler();
         var id = Guid.NewGuid();
-        var body = new IncidentStatusChangedMessage(id, "Open", "Assigned", DateTimeOffset.UtcNow).ToJson();
+        var body = new IncidentStatusChangedMessage(Guid.NewGuid(), id, "Open", "Assigned", DateTimeOffset.UtcNow).ToJson();
 
         Assert.True(handler.Handle(body));
 
@@ -29,7 +29,7 @@ public class NotificationHandlerTests
     public void Created_event_is_shown_as_new()
     {
         var handler = NewHandler();
-        var body = new IncidentStatusChangedMessage(Guid.NewGuid(), null, "Open", DateTimeOffset.UtcNow).ToJson();
+        var body = new IncidentStatusChangedMessage(Guid.NewGuid(), Guid.NewGuid(), null, "Open", DateTimeOffset.UtcNow).ToJson();
 
         handler.Handle(body);
 
@@ -51,7 +51,7 @@ public class NotificationHandlerTests
     [Fact]
     public void Contract_round_trips_through_json()
     {
-        var original = new IncidentStatusChangedMessage(Guid.NewGuid(), "Assigned", "Resolved", DateTimeOffset.UtcNow);
+        var original = new IncidentStatusChangedMessage(Guid.NewGuid(), Guid.NewGuid(), "Assigned", "Resolved", DateTimeOffset.UtcNow);
 
         var copy = IncidentStatusChangedMessage.FromJson(original.ToJson());
 

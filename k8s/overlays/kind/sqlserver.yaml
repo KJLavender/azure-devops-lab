@@ -1,0 +1,74 @@
+# 只在 kind（CI 的臨時叢集）裡用的 SQL Server。資料放 emptyDir，Pod 刪掉資料就沒了。
+# 正式環境不會自己在叢集裡跑資料庫，而是用 Azure SQL 這類託管服務（備份、高可用都由雲端處理）。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: incident-sql
+  labels:
+    app: incident-sql
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: incident-sql
+  template:
+    metadata:
+      labels:
+        app: incident-sql
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        # SQL Server 的 image 用 mssql 使用者（UID 10001）跑；寫成數字 K8s 才能確認不是 root
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sql
+          image: mcr.microsoft.com/mssql/server:2025-latest
+          ports:
+            - name: sql
+              containerPort: 1433
+          env:
+            - name: ACCEPT_EULA
+              value: "Y"
+            - name: MSSQL_SA_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: incident-sql, key: sa-password }
+          resources:
+            # SQL Server 至少要 2 GB 記憶體才肯啟動
+            requests:
+              cpu: 500m
+              memory: 2Gi
+            limits:
+              memory: 2560Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            tcpSocket: { port: sql }
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/opt/mssql
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: incident-sql
+  labels:
+    app: incident-sql
+spec:
+  type: ClusterIP
+  selector:
+    app: incident-sql
+  ports:
+    - name: sql
+      port: 1433
+      targetPort: sql

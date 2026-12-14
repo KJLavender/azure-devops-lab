@@ -5,3 +5,4 @@ resources:
   - namespace.yaml
   - api.yaml
   - notifier.yaml
+  - migrate-job.yaml

@@ -106,4 +106,19 @@ public class IncidentTests
 
         Assert.Empty(incident.PendingEvents);
     }
+
+    [Fact]
+    public void Text_longer_than_the_database_column_is_rejected()
+    {
+        var tooLong = new string('x', Incident.TextMaxLength + 1);
+
+        Assert.Throws<DomainException>(() => Incident.Report(new string('x', Incident.TitleMaxLength + 1), "", T0));
+        Assert.Throws<DomainException>(() => Incident.Report("標題", tooLong, T0));
+
+        var incident = NewIncident();
+        Assert.Throws<DomainException>(() => incident.Assign(new string('x', Incident.AssigneeMaxLength + 1), T0));
+        incident.Assign("Alice", T0);
+        Assert.Throws<DomainException>(() => incident.Resolve(tooLong, T0));
+        Assert.Equal(IncidentStatus.Assigned, incident.Status);
+    }
 }
