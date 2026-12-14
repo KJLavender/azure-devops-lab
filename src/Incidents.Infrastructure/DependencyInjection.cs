@@ -94,10 +94,19 @@ public static class DependencyInjection
             return 1;
         }
 
-        var pending = (await db.Database.GetPendingMigrationsAsync(ct)).ToList();
-        logger.LogInformation("migrate: {Count} pending migration(s): {Names}", pending.Count, string.Join(", ", pending));
-        await db.Database.MigrateAsync(ct);
-        logger.LogInformation("migrate: database is up to date");
-        return 0;
+        try
+        {
+            var pending = (await db.Database.GetPendingMigrationsAsync(ct)).ToList();
+            logger.LogInformation("migrate: {Count} pending migration(s): {Names}", pending.Count, string.Join(", ", pending));
+            await db.Database.MigrateAsync(ct);
+            logger.LogInformation("migrate: database is up to date");
+            return 0;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            // 資料庫還沒開好是常見情況（K8s Job 會自動重試），印一行就好，不用整段 stack trace
+            logger.LogError("migrate: failed: {Message}", ex.Message);
+            return 1;
+        }
     }
 }
