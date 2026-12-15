@@ -28,3 +28,6 @@ Thumbs.db
 
 # Stryker.NET mutation testing 報告
 StrykerOutput/
+
+# MCP agent eval 的結果（每次跑都不一樣，不進版控）
+evals/mcp-agent/results/
