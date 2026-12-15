@@ -54,7 +54,7 @@ Moving from in-memory storage to SQL Server only added classes in `Infrastructur
 Needs the .NET 10 SDK, and Docker for the SQL Server parts.
 
 ```bash
-dotnet test                                   # 66 tests; 8 of them start SQL Server in Docker
+dotnet test                                   # 96 tests; 8 of them start SQL Server in Docker
 dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
@@ -198,6 +198,7 @@ These run on every PR. A failing check blocks the merge.
 - **Dependency review** (`security.yml`) blocks a PR that adds or upgrades a package with a known high or critical vulnerability, or with a GPL/AGPL license.
 - **NuGet audit**: `dotnet restore` checks every package, including indirect ones, against the advisory database. Warnings are treated as errors, so a vulnerable package fails the build.
 - **Trivy** (`ci.yml`) scans each image. All findings go to the repo's Security tab. The build fails on high or critical issues that already have a fix. An issue that can't be exploited here can be listed in `.trivyignore.yaml` with a reason and an expiry date. After that date the build fails again, so someone has to look at it again.
+- **Mutation testing** (`ci.yml`, Stryker.NET) checks that the tests actually catch bugs. It makes small changes to the Domain code, such as turning `>` into `>=`, and runs the tests against each one. If the tests still pass, that change "survived". The job fails when the share of caught changes drops below the `break` value in `stryker-config.json`. Run it locally with `cd tests/Incidents.Domain.Tests && dotnet tool restore && dotnet stryker --config-file ../../stryker-config.json`.
 - **Dependabot** opens PRs each week for new versions of NuGet packages, GitHub Actions and the .NET base images. Fixes for known vulnerabilities come as soon as they are published.
 - **Secret scanning** with push protection rejects a push that contains something that looks like a key or token.
 

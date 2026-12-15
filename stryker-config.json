@@ -1,0 +1,16 @@
+{
+  "stryker-config": {
+    "project": "Incidents.Domain.csproj",
+    "reporters": [
+      "html",
+      "json",
+      "markdown",
+      "progress"
+    ],
+    "thresholds": {
+      "high": 90,
+      "low": 88,
+      "break": 88
+    }
+  }
+}

@@ -83,6 +83,40 @@ jobs:
           name: test-results
           path: TestResults
 
+  # Mutation testing：Stryker.NET 自動把程式改壞（例如把 > 改成 >=），看 test 抓不抓得到。
+  # 分數低於 stryker-config.json 的 break 門檻就失敗，PR 不能 merge。
+  # 只跑 Domain：商業規則都在這裡，而且 mutation testing 很慢。
+  mutation:
+    name: Mutation testing (Domain)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore tools
+        run: dotnet tool restore
+
+      - name: Run Stryker
+        working-directory: tests/Incidents.Domain.Tests
+        run: dotnet stryker --config-file ../../stryker-config.json --output "$RUNNER_TEMP/stryker"
+
+      - name: Add report to job summary
+        if: always()
+        run: |
+          report="$RUNNER_TEMP/stryker/reports/mutation-report.md"
+          if [ -f "$report" ]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: Upload mutation report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutation-report
+          path: ${{ runner.temp }}/stryker/reports
+          if-no-files-found: ignore
+
   image:
     # 不在 name 裡放 matrix 變數：GitHub 會自動顯示成 Image (api)、Image (notifier)，
     # job 被跳過時也不會出現 ${{ }} 原文

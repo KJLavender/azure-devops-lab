@@ -54,7 +54,7 @@ scripts/                     Demo、smoke test、退版、APIM 檢查、Azure �
 需要 .NET 10 SDK；SQL Server 的部分需要 Docker。
 
 ```bash
-dotnet test                                   # 66 個測試，其中 8 個會用 Docker 開 SQL Server
+dotnet test                                   # 96 個測試，其中 8 個會用 Docker 開 SQL Server
 dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
@@ -213,6 +213,7 @@ APIM 故意放在最後：它會匯入 API 的 OpenAPI 文件，所以要等新�
 - **Dependency review**（`security.yml`）：PR 新加或升級的套件，如果有已知的高風險或嚴重漏洞，或是 GPL/AGPL 授權，就擋下來。
 - **NuGet audit**：`dotnet restore` 時會用漏洞資料庫檢查每個套件，連間接用到的也算。這個專案把警告當成錯誤，所以有漏洞的套件會讓 build 失敗。
 - **Trivy**（`ci.yml`）：掃每個 image。所有結果都上傳到 repo 的 Security 分頁；有修補版本的高風險或嚴重漏洞會讓 build 失敗。在這裡沒辦法被利用的漏洞，可以寫進 `.trivyignore.yaml`，但要寫理由和到期日。過了到期日 build 會再次失敗，逼人重新檢查一次。
+- **Mutation testing**（`ci.yml`，Stryker.NET）：檢查測試是不是真的抓得到錯。它會把 Domain 的程式小改一下，例如把 `>` 改成 `>=`，每改一處就跑一次測試。測試還是全過，就代表這個改動「存活」了。被抓到的比例低於 `stryker-config.json` 的 `break` 門檻時，這個 job 會失敗。本機執行：`cd tests/Incidents.Domain.Tests && dotnet tool restore && dotnet stryker --config-file ../../stryker-config.json`。
 - **Dependabot**：每週替 NuGet 套件、GitHub Actions 和 .NET base image 的新版本開 PR。已知漏洞的修補一公布就會馬上開。
 - **Secret scanning**：開了 push protection，push 的內容裡如果有看起來像金鑰或 token 的東西，會直接被拒絕。
 
