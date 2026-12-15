@@ -56,6 +56,21 @@ public class IncidentApiClientTests
     }
 
     [Fact]
+    public async Task Sends_demo_roles_only_when_set()
+    {
+        var stub1 = new StubHandler(_ => EmptyList());
+        var http1 = new HttpClient(stub1);
+        IncidentApiClient.Configure(http1, null, null, " Incidents.Read ");
+        var (withoutRoles, stub2) = Create(null, null, _ => EmptyList());
+
+        await new IncidentApiClient(http1).ListAsync(CancellationToken.None);
+        await withoutRoles.ListAsync(CancellationToken.None);
+
+        Assert.Equal("Incidents.Read", stub1.Last!.Headers.GetValues("X-Demo-Roles").Single());
+        Assert.False(stub2.Last!.Headers.Contains("X-Demo-Roles"));
+    }
+
+    [Fact]
     public async Task Unauthorized_says_to_check_the_key()
     {
         var (client, _) = Create(null, "wrong", _ => new HttpResponseMessage(HttpStatusCode.Unauthorized));

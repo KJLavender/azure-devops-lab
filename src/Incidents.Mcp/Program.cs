@@ -15,7 +15,8 @@ builder.Logging.AddConsole(o => o.LogToStandardErrorThreshold = LogLevel.Trace);
 var http = builder.Services.AddHttpClient<IncidentApiClient>(http => IncidentApiClient.Configure(
     http,
     builder.Configuration["INCIDENT_API_URL"],
-    builder.Configuration["APIM_SUBSCRIPTION_KEY"]));
+    builder.Configuration["APIM_SUBSCRIPTION_KEY"],
+    builder.Configuration["INCIDENT_DEMO_ROLES"]));
 
 // 連雲端的 API 時要登入：設定 INCIDENT_API_SCOPE（例如 api://<client-id>/.default），
 // 就用目前登入的身分（az login 或 VS Code 的 Azure 帳號）拿 token。本機 Demo 不用設。

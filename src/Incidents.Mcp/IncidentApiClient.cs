@@ -31,7 +31,7 @@ public sealed class IncidentApiClient(HttpClient http)
     /// 設定網址和 APIM 金鑰。網址結尾一定補「/」，呼叫時用不含開頭斜線的相對路徑，
     /// 這樣 https://x.azure-api.net/incidents-api 的前綴才會保留，不會被換掉。
     /// </summary>
-    public static void Configure(HttpClient http, string? baseUrl, string? subscriptionKey)
+    public static void Configure(HttpClient http, string? baseUrl, string? subscriptionKey, string? demoRoles = null)
     {
         var url = string.IsNullOrWhiteSpace(baseUrl) ? DefaultUrl : baseUrl.Trim();
         if (!url.EndsWith('/')) url += "/";
@@ -41,6 +41,10 @@ public sealed class IncidentApiClient(HttpClient http)
         // 本機 Demo 沒有登入時，API 用這個 header 記錄「誰做的」，稽核紀錄裡會看到是 AI 改的。
         // 正式環境看的是 token 裡的身分，這個 header 會被忽略
         http.DefaultRequestHeaders.Add("X-Demo-User", Uri.EscapeDataString(DemoActor));
+        // 本機模擬權限比較小的 AI 身分，例如只給 Incidents.Read（evals/mcp-agent 用它測「沒權限要被擋」）。
+        // 跟 X-Demo-User 一樣，只有本機的開發用身分會看這個 header
+        if (!string.IsNullOrWhiteSpace(demoRoles))
+            http.DefaultRequestHeaders.Add("X-Demo-Roles", demoRoles.Trim());
     }
 
     public const string DemoActor = "AI 助手（MCP）";

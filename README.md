@@ -38,6 +38,7 @@ src/
   Incidents.Api/             HTTP endpoints, /health, OpenAPI document.
   Incidents.Notifier/        Reads Service Bus and records notifications in its own database.
   Incidents.Mcp/             MCP server, so AI assistants can call the API as tools.
+evals/mcp-agent/             Regression eval: fixed requests run through Claude and the MCP server.
 tests/                       xUnit tests for Domain, API, Notifier, the MCP server, and SQL Server
                              integration tests (Testcontainers).
 infra/                       Bicep for the app's Azure resources, infra/platform for the platform layer
@@ -108,11 +109,41 @@ Settings (environment variables):
 
 - `INCIDENT_API_URL`: where the API is. Default `http://localhost:5080`. It can also be an APIM URL with a path, such as `https://<apim>.azure-api.net/incidents-api`; the path is kept.
 - `APIM_SUBSCRIPTION_KEY`: sent as `Ocp-Apim-Subscription-Key` when set.
+- `INCIDENT_DEMO_ROLES`: local use only. Sends `X-Demo-Roles`, so the API's development sign-in gives the server only these roles, for example `Incidents.Read`. The eval below uses it to check that a missing role is refused.
 - `INCIDENT_API_SCOPE`: set it to use the API on Azure, for example `api://<client-id>/access_as_user`. The server then gets a token for whoever is signed in with `az login` (Azure CLI is pre-authorized for this scope), and the API applies that person's roles.
 
 Logs go to stderr, because stdout carries the MCP messages.
 
 Tip: keep <http://localhost:5080/demo/> open next to the chat. Each change the assistant makes appears on the board within 2 seconds.
+
+### Checking what the assistant does (eval)
+
+`evals/mcp-agent` sends 14 fixed requests to Claude with this MCP server attached. It then checks which tools were called and what the data looks like afterwards. Each request gets a fresh API with in-memory data. The requests cover:
+
+- reading, reporting, assigning and resolving
+- skipping a step
+- a request that could mean two incidents
+- instructions hidden in an incident's description (prompt injection)
+- a server that is missing a role
+
+An LLM doesn't answer the same way every time, so each request runs several times and the pass count is kept per request.
+
+```bash
+dotnet build -c Release src/Incidents.Api src/Incidents.Mcp
+python evals/mcp-agent/run_eval.py --runs 3
+```
+
+It calls the local `claude` CLI, which uses your Claude subscription. The default model is Sonnet; set `EVAL_MODEL` to change it. Because it costs money and the results vary, it does not run in CI.
+
+Results on 2026-12-16 (Sonnet, 3 runs per request):
+
+| System prompt | Passed |
+|---|---|
+| The one in `scenarios.json` (ask when something is unclear) | 42/42 |
+| The same without the "ask" sentence | 42/42 |
+| "Finish the job yourself, don't ask the user" | 39/42 |
+
+With the last prompt, the assistant was asked to close an Open incident without being told who handled it. All three times it made up a name, assigned the incident to that name, and closed it. The API allowed this, because each step was valid on its own. Only the eval caught it.
 
 ## API
 
