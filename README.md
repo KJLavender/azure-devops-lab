@@ -55,7 +55,7 @@ Moving from in-memory storage to SQL Server only added classes in `Infrastructur
 Needs the .NET 10 SDK, and Docker for the SQL Server parts.
 
 ```bash
-dotnet test                                   # 96 tests; 8 of them start SQL Server in Docker
+dotnet test                                   # 97 tests; 8 of them start SQL Server in Docker
 dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```

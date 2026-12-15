@@ -55,7 +55,7 @@ scripts/                     Demo、smoke test、退版、APIM 檢查、Azure �
 需要 .NET 10 SDK；SQL Server 的部分需要 Docker。
 
 ```bash
-dotnet test                                   # 96 個測試，其中 8 個會用 Docker 開 SQL Server
+dotnet test                                   # 97 個測試，其中 8 個會用 Docker 開 SQL Server
 dotnet run --project src/Incidents.Api --urls http://localhost:5080
 bash scripts/smoke-test.sh http://localhost:5080
 ```
