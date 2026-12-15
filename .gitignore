@@ -25,3 +25,6 @@ plans/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Stryker.NET mutation testing 報告
+StrykerOutput/
